@@ -1,0 +1,6 @@
+{
+  "host": "192.168.1.100",
+  "http_port": 8100,
+  "client_name": "RecWeb",
+  "mac": ""
+}

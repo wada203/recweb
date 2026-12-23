@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RecWeb — BDZ レコーダー操作</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">RecWeb</div>
+  <div id="device-info" class="device-info">接続中…</div>
+  <div class="header-right">
+    <div id="disk-widget" class="disk-widget" title="録画先の空き容量"></div>
+    <button id="btn-wake" class="btn" title="Wake-on-LANでレコーダーを起動します">電源ON</button>
+    <button id="btn-refresh" class="btn">更新</button>
+  </div>
+</header>
+
+<div id="notices" class="notices"></div>
+
+<nav class="tabs">
+  <button class="tab active" data-tab="schedules">予約</button>
+  <button class="tab" data-tab="new">新規予約</button>
+  <button class="tab" data-tab="titles">録画</button>
+</nav>
+
+<main>
+  <!-- ===== 予約一覧 ===== -->
+  <section id="tab-schedules" class="tabpage active">
+    <div id="conflict-panel" class="panel conflict-panel" style="display:none"></div>
+    <div class="toolbar">
+      <span id="sched-count" class="count"></span>
+      <span class="spacer"></span>
+      <button id="btn-sched-delete" class="btn danger" disabled>選択を削除</button>
+    </div>
+    <div class="tablewrap">
+      <table id="sched-table">
+        <thead><tr>
+          <th class="chk"><input type="checkbox" id="sched-checkall"></th>
+          <th data-sort="title">タイトル</th>
+          <th data-sort="startSort">開始</th>
+          <th data-sort="duration">尺</th>
+          <th data-sort="wave">波</th>
+          <th data-sort="quality">品質</th>
+          <th data-sort="creator">作成者</th>
+          <th>状態</th>
+          <th></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ===== 新規予約 ===== -->
+  <section id="tab-new" class="tabpage">
+    <nav class="subtabs">
+      <button class="subtab active" data-sub="epg">番組表</button>
+      <button class="subtab" data-sub="search">キーワード検索</button>
+      <button class="subtab" data-sub="manual">日時指定</button>
+      <button class="subtab" data-sub="prefrec">おまかせ・まる録</button>
+    </nav>
+
+    <div id="sub-epg" class="subpage active">
+      <div class="toolbar">
+        <label>放送波
+          <select id="epg-wave">
+            <option value="TRD">地上波</option>
+            <option value="BS">BS</option>
+            <option value="CS">CS</option>
+          </select>
+        </label>
+        <label>日付 <select id="epg-date"></select></label>
+        <span class="spacer"></span>
+        <button id="btn-epg-refresh" class="btn">番組表を更新</button>
+      </div>
+      <div class="split">
+        <div id="epg-services" class="service-list"></div>
+        <div class="tablewrap grow">
+          <table id="epg-table">
+            <thead><tr><th data-sort="start">開始</th><th data-sort="end">終了</th><th data-sort="title">タイトル</th><th>内容</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div id="sub-search" class="subpage">
+      <div class="toolbar">
+        <input id="search-input" type="text" placeholder="キーワード（番組名・内容）" size="30">
+        <button id="btn-search" class="btn primary">検索</button>
+      </div>
+      <div id="keyword-history" class="chips"></div>
+      <div class="tablewrap">
+        <table id="search-table">
+          <thead><tr><th data-sort="start">開始</th><th data-sort="wave">波</th><th data-sort="serviceName">チャンネル</th><th data-sort="title">タイトル</th><th>内容</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="sub-manual" class="subpage">
+      <form id="manual-form" class="form">
+        <label>タイトル <input type="text" id="mf-title" value="手動予約"></label>
+        <label>放送波
+          <select id="mf-wave">
+            <option value="TRD">地上波</option>
+            <option value="BS">BS</option>
+            <option value="CS">CS</option>
+          </select>
+        </label>
+        <label>チャンネル <select id="mf-channel" size="8"></select></label>
+        <label>日付 <input type="date" id="mf-date" required></label>
+        <label>開始時刻 <input type="time" id="mf-time" required></label>
+        <label>尺（分） <input type="number" id="mf-duration" value="30" min="1" max="1440"></label>
+        <label>繰り返し
+          <select id="mf-condition"></select>
+        </label>
+        <label>録画品質
+          <select id="mf-quality"></select>
+        </label>
+        <label>録画先
+          <select id="mf-destination">
+            <option value="HDD">内蔵HDD</option>
+            <option value="USBHDD">USB HDD</option>
+          </select>
+        </label>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">予約する</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="sub-prefrec" class="subpage">
+      <div class="toolbar">
+        <span class="hint">おまかせ・まる録の自動録画条件。「対象チャンネル」はLANからは変更できません（本体で設定）。</span>
+        <span class="spacer"></span>
+        <button id="btn-prefrec-new" class="btn primary">条件を追加</button>
+      </div>
+      <div class="tablewrap">
+        <table id="prefrec-table">
+          <thead><tr><th data-sort="keyword">キーワード</th><th data-sort="name">名前</th><th data-sort="timeScope">時間帯</th><th data-sort="broadcastScope">放送</th><th data-sort="quality">品質</th><th data-sort="destination">録画先</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== 録画タイトル ===== -->
+  <section id="tab-titles" class="tabpage">
+    <div class="toolbar">
+      <label><input type="checkbox" id="titles-grouped"> グループ表示</label>
+      <select id="titles-filter">
+        <option value="all">すべて</option>
+        <option value="unwatched">未視聴</option>
+        <option value="watched">視聴済み</option>
+        <option value="protected">保護あり</option>
+      </select>
+      <input id="titles-search" type="text" placeholder="タイトルで絞り込み" size="20">
+      <span id="titles-count" class="count"></span>
+      <span class="spacer"></span>
+      <button id="btn-titles-delete" class="btn danger" disabled>選択を削除</button>
+    </div>
+    <div class="tablewrap">
+      <table id="titles-table">
+        <thead><tr>
+          <th class="chk"><input type="checkbox" id="titles-checkall"></th>
+          <th data-sort="title">タイトル</th>
+          <th data-sort="startSort">録画日時</th>
+          <th data-sort="duration">尺</th>
+          <th data-sort="size">容量</th>
+          <th data-sort="watched">視聴</th>
+          <th></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<!-- 汎用モーダル -->
+<div id="modal-backdrop" class="modal-backdrop" style="display:none">
+  <div class="modal">
+    <div class="modal-title" id="modal-title"></div>
+    <div class="modal-body" id="modal-body"></div>
+    <div class="modal-actions" id="modal-actions"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast" style="display:none"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

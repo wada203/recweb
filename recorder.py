@@ -1,0 +1,563 @@
+"""BDZ recorder device client: SOAP control, EPG decode, Wake-on-LAN.
+
+Standard library only. All device requests are serialized with a lock
+(the recorder answers 503 to parallel requests).
+"""
+import html
+import json
+import os
+import random
+import re
+import socket
+import struct
+import threading
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+import zlib
+from datetime import datetime, timedelta, timezone
+
+JST = timezone(timedelta(hours=9))
+BASE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(BASE, "data")
+
+XSRS_TYPE = "urn:schemas-xsrs-org:service:X_ScheduledRecording:2"
+PVR_TYPE = "urn:schemas-s-bras-org:service:X_PvrControl:1"
+CDS_TYPE = "urn:schemas-upnp-org:service:ContentDirectory:1"
+XSRS_NS = "urn:schemas-xsrs-org:metadata-1-0/x_srs/"
+
+# broadcastingType: terrestrial=2, BS=3, 110degCS=4, BS4K=23, CS4K=24
+WAVE_BY_TYPE = {2: "TRD", 3: "BS", 4: "CS", 23: "ADVBSD", 24: "ADVCS"}
+TYPE_BY_WAVE = {"TRD": 2, "BS": 3, "CS": 4, "ADVBSD": 23, "ADVCS": 24}
+
+QUALITIES = [
+    (100, "DR"), (210, "XR"), (220, "XSR"), (230, "SR"),
+    (240, "LSR"), (250, "LR"), (260, "ER"), (270, "EER"),
+]
+
+CONDITIONS = [("1", "単発"), ("d", "毎日"), ("w1", "毎週月"), ("w2", "毎週火"), ("w3", "毎週水"),
+              ("w4", "毎週木"), ("w5", "毎週金"), ("w6", "毎週土"), ("w7", "毎週日")]
+
+EPG_FILES = {"TRD": "EPG_TRDEPG_FILE.dat", "BS": "EPG_BSEPG_FILE.dat", "CS": "EPG_CSEPG_FILE.dat"}
+EPG_TTL = 30 * 60  # seconds
+
+
+class RecorderError(Exception):
+    def __init__(self, code, desc):
+        self.code, self.desc = code, desc
+        super().__init__(f"{code}: {desc}")
+
+
+class NotRegistered(RecorderError):
+    def __init__(self):
+        super().__init__(403, "クライアント機器が未登録です。本体の［設定］＞［通信設定］＞［ホームサーバー設定］＞［未登録機器一覧］で登録してください。")
+
+
+def _be16(b, i): return (b[i] << 8) | b[i + 1]
+
+
+def _be32(b, i): return struct.unpack_from(">I", b, i)[0]
+
+
+_PUA = re.compile(r"[\ue000-\uf8ff]")
+
+def _clean(b):
+    s = b.decode("utf-8", "replace").replace("\x00", "")
+    return _PUA.sub("", s).strip()
+
+
+class Recorder:
+    def __init__(self, host, client_name="RecWeb", wol_mac=None):
+        self.host = host
+        self.port = 64220
+        self.epg_port = 60151
+        self.client = f'av=5.0; mn="{client_name}";'
+        self.lock = threading.RLock()         # serialize every device request (reentrant: facts() wraps call())
+        self.wol_mac = wol_mac                # cached; filled from X_GetPrivateIp / UDN
+        self._desc = None
+        self._facts = None
+        self._epg = {}                        # wave -> {"loaded": ts, "services": {sid: {...}}}
+
+    # ---------- low level ----------
+
+    def _http(self, url, data=None, headers=None, timeout=10):
+        req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
+        req.add_header("X-AV-Client-Info", self.client)
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+
+    def _wol(self):
+        if not self.wol_mac:
+            return False
+        mac = bytes.fromhex(self.wol_mac.replace(":", "").replace("-", ""))
+        pkt = b"\xff" * 6 + mac * 16
+        # 送信先: 制限ブロードキャスト＋設定hostから導出した/24サブネットのブロードキャスト
+        targets = ["255.255.255.255"]
+        parts = self.host.split(".")
+        if len(parts) == 4 and all(p.isdigit() for p in parts):
+            sub = ".".join(parts[:3]) + ".255"
+            if sub not in targets:
+                targets.append(sub)
+        for target in targets:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                s.sendto(pkt, (target, 9))
+                s.close()
+            except OSError:
+                pass
+        return True
+
+    def wake_up(self, wait_sec=60):
+        """Send WoL magic packet and wait until the device accepts TCP connections."""
+        if not self.wol_mac:
+            raise RecorderError(0, "MAC住所が未設定のためWake-on-LANできません（config.jsonのmac設定か、オンライン時に本体へMAC取得を依頼してください）")
+        self._wol()
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            try:
+                s = socket.create_connection((self.host, self.port), timeout=3)
+                s.close()
+                self._facts = None  # refetch on next status
+                return True
+            except OSError:
+                time.sleep(3)
+        return False
+
+    def _soap_raw(self, control, stype, action, args, timeout=10):
+        inner = "".join(f"<{k}>{html.escape(str(v), quote=False)}</{k}>" for k, v in args)
+        body = ('<?xml version="1.0" encoding="utf-8"?>'
+                '<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" '
+                'xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>'
+                f'<u:{action} xmlns:u="{stype}">{inner}</u:{action}></s:Body></s:Envelope>').encode()
+        url = f"http://{self.host}:{self.port}{control}"
+        try:
+            return self._http(url, body, {"Content-Type": 'text/xml; charset="utf-8"',
+                                          "Accept-Language": "ja",
+                                          "SOAPACTION": f'"{stype}#{action}"'}, timeout)
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def call(self, control, stype, action, args, timeout=10):
+        """One logical call, retried with WoL when the device is asleep/offline.
+
+        Returns dict of response output arguments (Result kept as raw text)."""
+        last = None
+        for attempt in range(3):
+            with self.lock:
+                try:
+                    status, raw = self._soap_raw(control, stype, action, args, timeout)
+                except (urllib.error.URLError, socket.timeout, ConnectionError, OSError) as e:
+                    last = e
+                    self._wol()
+                    time.sleep(8 if attempt == 0 else 3)
+                    continue
+            if status == 403:
+                raise NotRegistered()
+            text = raw.decode("utf-8", "replace")
+            if status != 200:
+                m = re.search(r"<errorCode>(\d+)</errorCode>.*?<errorDescription>([^<]*)</errorDescription>", text, re.S)
+                if m:
+                    raise RecorderError(int(m.group(1)), m.group(2))
+                last = RecorderError(status, text[:200])
+                time.sleep(random.uniform(0.5, 1.0))
+                continue
+            # success: collect output args
+            out = {}
+            try:
+                root = ET.fromstring(text)
+                resp = root.find(".//{http://schemas.xmlsoap.org/soap/envelope/}Body/*")
+                if resp is not None:
+                    for child in resp:
+                        tag = child.tag.split("}")[-1]
+                        out[tag] = (child.text or "")
+            except ET.ParseError:
+                out = {"Result": text}
+            return out
+        raise RecorderError(0, f"機器が応答しません: {last}")
+
+    # ---------- facts ----------
+
+    def description(self):
+        with self.lock:
+            status, raw = self._http(f"http://{self.host}:{self.port}/description.xml",
+                                     headers={"Accept-Language": "ja"})
+        text = raw.decode("utf-8", "replace")
+        self._desc = text
+        if self.wol_mac is None:
+            m = re.search(r"UDN>uuid:[0-9a-fA-F-]+", text)
+            if m:
+                tail = m.group(0)[-12:]
+                if re.fullmatch(r"[0-9a-fA-F]{12}", tail):
+                    self.wol_mac = tail
+                    self._save_cfg()
+        return text
+
+    def friendly(self):
+        try:
+            d = ET.fromstring(self._desc or self.description())
+            ns = {"": "urn:schemas-upnp-org:device-1-0"}
+            el = d.find(".//{urn:schemas-upnp-org:device-1-0}friendlyName")
+            return el.text if el is not None else ""
+        except ET.ParseError:
+            return ""
+
+    def facts(self, force=False):
+        if self._facts and not force:
+            return self._facts
+        with self.lock:
+            try:
+                fw = self.call("/X_PvrControl", PVR_TYPE, "X_GetFirmwareVersion", [])
+                ip = self.call("/X_PvrControl", PVR_TYPE, "X_GetPrivateIp", [])
+            except RecorderError:
+                return None
+        result = html.unescape(ip.get("Result", ""))
+        mac = None
+        m = re.search(r"(?:macAddr|MAC|HardwareAddress)>([0-9A-Fa-f:]{12,17})<", result)
+        if m:
+            mac = m.group(1)
+        if mac:
+            self.wol_mac = mac.replace(":", "")
+            self._save_cfg()
+        fw_text = fw.get("Result", "")
+        mfw = re.search(r"<version>([^<]+)</version>", fw_text)
+        self._facts = {"firmware": mfw.group(1) if mfw else fw_text.strip(),
+                       "privateIpXml": result,
+                       "mac": self.wol_mac}
+        return self._facts
+
+    def play_status(self):
+        r = self.call("/X_PvrControl", PVR_TYPE, "X_GetPlayStatus", [])
+        return html.unescape(r.get("Result", ""))
+
+    def _save_cfg(self):
+        os.makedirs(DATA, exist_ok=True)
+        path = os.path.join(DATA, "device.json")
+        cfg = {"host": self.host, "mac": self.wol_mac}
+        try:
+            with open(path, "w") as f:
+                json.dump(cfg, f)
+        except OSError:
+            pass
+
+    @classmethod
+    def load(cls, config_path):
+        with open(config_path) as f:
+            cfg = json.load(f)
+        host = cfg["host"]
+        mac = cfg.get("mac")
+        dev_path = os.path.join(DATA, "device.json")
+        if not mac and os.path.exists(dev_path):
+            try:
+                with open(dev_path) as f:
+                    mac = json.load(f).get("mac")
+            except (OSError, json.JSONDecodeError):
+                pass
+        return cls(host, cfg.get("client_name", "RecWeb"), mac)
+
+    # ---------- XSRS: schedules ----------
+
+    @staticmethod
+    def parse_items(result_xml):
+        """Parse <xsrs> list XML into a list of dicts."""
+        items = []
+        root = None
+        try:
+            root = ET.fromstring(result_xml)
+        except ET.ParseError:
+            try:
+                root = ET.fromstring(html.unescape(result_xml))
+            except ET.ParseError:
+                return items
+        for it in root:
+            tag = it.tag.split("}")[-1]
+            if tag not in ("item", "object"):
+                continue
+            d = {"_id": it.get("id") or "", "_type": tag}
+            for ch in it:
+                key = ch.tag.split("}")[-1]
+                if key == "scheduledChannelID":
+                    d["channel"] = {"serviceId": ch.text, "broadcastingType": ch.get("broadcastingType"),
+                                    "channelType": ch.get("channelType")}
+                elif key == "desiredMatchingID":
+                    d["matchingId"] = {"value": ch.text, "type": ch.get("type")}
+                elif key == "lastPlaybackTime":
+                    d["lastPlaybackTime"] = {"value": ch.text, "resumePoint": ch.get("resumePoint")}
+                elif key == "searchSetting":
+                    sub = {"_type": ch.get("type", ""), "_logic": ch.get("logic", "")}
+                    for gc in ch:
+                        sub[gc.tag.split("}")[-1]] = (gc.text or "").strip()
+                    d["searchSetting"] = sub
+                elif key == "portableRecordFile":
+                    continue
+                else:
+                    txt = "".join(ch.itertext()).strip()
+                    d[key] = txt
+            items.append(d)
+        return items
+
+    def schedule_list(self, count=200):
+        out = []
+        start = 0
+        while True:
+            r = self.call("/XSRS", XSRS_TYPE, "X_GetRecordScheduleList",
+                          [("SearchCriteria", ""), ("StartingIndex", start), ("RequestedCount", min(count, 200)),
+                           ("SortCriteria", "-scheduledStartDateTime"), ("Filter", "*")])
+            items = self.parse_items(r.get("Result", ""))
+            out += items
+            total = int(r.get("TotalMatches", "0") or 0)
+            start += len(items)
+            if not items or start >= total:
+                break
+        return out
+
+    # NOTE: X_GetRecordScheduleInfoExt does not exist on this device (401);
+    # details are served from the schedule list instead.
+
+    def conflict_list(self, elements):
+        r = self.call("/XSRS", XSRS_TYPE, "X_GetConflictList", [("Elements", elements)])
+        return self.parse_items(r.get("Result", ""))
+
+    @staticmethod
+    def build_elements(sched_id="", title="", start_iso="", duration_sec=0, condition="1",
+                       wave="TRD", service_id=None, quality=250, destination="HDD",
+                       event_id=None):
+        sid = int(service_id) if not isinstance(service_id, str) else int(service_id, 16)
+        bt = TYPE_BY_WAVE[wave]
+        matching = ""
+        if event_id is not None:
+            matching = (f'<desiredMatchingID type="SI_PROGRAMID">'
+                        f',,0x{sid:x},0x{int(event_id):x}</desiredMatchingID>')
+        return (f'<xsrs xmlns="{XSRS_NS}"><item id="{sched_id}">'
+                f'<title>{html.escape(title, quote=False)}</title>'
+                f'<scheduledStartDateTime>{start_iso}</scheduledStartDateTime>'
+                f'<scheduledDuration>{int(duration_sec)}</scheduledDuration>'
+                f'<scheduledConditionID>{condition}</scheduledConditionID>'
+                f'<scheduledChannelID broadcastingType="{bt}" channelType="2">0x{sid:04x}</scheduledChannelID>'
+                f'{matching}'
+                f'<desiredQualityMode>{quality}</desiredQualityMode>'
+                f'<priorityFlag>0</priorityFlag>'
+                f'<recordDestinationID>{destination}</recordDestinationID>'
+                f'<portableRecordFile target="preselect" transferPath="none"></portableRecordFile>'
+                f'</item></xsrs>')
+
+    def create_reservation(self, elements):
+        r = self.call("/XSRS", XSRS_TYPE, "X_CreateRecordSchedule", [("Elements", elements)])
+        return r.get("RecordScheduleID", "")
+
+    def delete_reservation(self, sched_id):
+        self.call("/XSRS", XSRS_TYPE, "X_DeleteRecordSchedule", [("RecordScheduleID", sched_id)])
+
+    def delete_reservation_by_match(self, chan_service, start_dt):
+        """Recorder-made (1100) schedules get renumbered; find by channel+start then delete."""
+        for s in self.schedule_list():
+            ch = (s.get("channel") or {}).get("serviceId", "")
+            st = s.get("scheduledStartDateTime", "")
+            if ch.lower() == chan_service.lower() and st.startswith(start_dt):
+                self.delete_reservation(s["_id"])
+                return s["_id"]
+        raise RecorderError(804, "該当する予約が見つかりません（本体側で変更された可能性）")
+
+    # ---------- XSRS: titles ----------
+
+    def title_list(self, destination=None, count=200):
+        criteria = "" if destination in (None, "HDD") else f'recordDestinationID="{destination}"'
+        out, start = [], 0
+        while True:
+            r = self.call("/XSRS", XSRS_TYPE, "X_GetTitleList",
+                          [("SearchCriteria", criteria), ("StartingIndex", start),
+                           ("RequestedCount", min(count, 200)),
+                           ("SortCriteria", "-scheduledStartDateTime"), ("Filter", "*")])
+            items = self.parse_items(r.get("Result", ""))
+            out += items
+            total = int(r.get("TotalMatches", "0") or 0)
+            start += len(items)
+            if not items or start >= total:
+                break
+        return out
+
+    def delete_title(self, title_id):
+        self.call("/XSRS", XSRS_TYPE, "X_DeleteTitle", [("TitleID", title_id)])
+
+    @staticmethod
+    def build_title_update(title_id, title=None, protected=None, is_new=None, marking=None):
+        props = ""
+        if title is not None:
+            props += f"<title>{html.escape(title, quote=False)}</title>"
+        if protected is not None:
+            props += f"<titleProtectFlag>{int(protected)}</titleProtectFlag>"
+        if is_new is not None:
+            props += f"<titleNewFlag>{int(is_new)}</titleNewFlag>"
+        if marking is not None:
+            props += f"<markingID>{html.escape(marking, quote=False)}</markingID>"
+        return f'<xsrs xmlns="{XSRS_NS}"><item id="{title_id}">{props}</item></xsrs>'
+
+    def update_title(self, elements):
+        self.call("/XSRS", XSRS_TYPE, "X_UpdateTitle", [("Elements", elements)])
+
+    def media_info(self, destination="HDD"):
+        r = self.call("/X_PvrControl", PVR_TYPE, "X_GetMediaInfo", [("recordDestinationID", destination)])
+        return html.unescape(r.get("Result", ""))
+
+    # ---------- channels ----------
+
+    def live_channels(self, wave="TRD"):
+        bt = TYPE_BY_WAVE[wave]
+        r = self.call("/X_PvrControl", PVR_TYPE, "X_GetLiveChList",
+                      [("BroadcastType", str(bt)), ("SkipChannel", "0")])
+        result = html.unescape(r.get("Result", ""))
+        ids = re.findall(r"(\d+)_?", result)
+        # entries look like decimal object ids (1024 = 0x0400); dedupe, keep order
+        seen, out = set(), []
+        for v in ids:
+            n = int(v)
+            if n and n not in seen and n < 0x10000:
+                seen.add(n)
+                out.append(n)
+        return out
+
+    # ---------- pref-rec (おまかせ・まる録) ----------
+
+    def prefrec_list(self):
+        r = self.call("/X_PvrControl", PVR_TYPE, "X_GetPrefRecSettingList",
+                      [("SearchCriteria", ""), ("Filter", "*"), ("StartingIndex", 0),
+                       ("RequestedCount", 200), ("SortCriteria", ""), ("Format", "")])
+        return self.parse_items(r.get("Result", ""))
+
+    @staticmethod
+    def build_prefrec_elements(keyword, quality=250, destination="HDD", time_scope="ALL",
+                               broadcast_scope="ALL", setting_id=None):
+        id_attr = f' id="{setting_id}"' if setting_id else ""
+        return (f'<xsrs xmlns="{XSRS_NS}"><object type="SEARCH"{id_attr}>'
+                f'<desiredQualityMode>{quality}</desiredQualityMode>'
+                f'<desiredQualityModeForAdvanced>{quality}</desiredQualityModeForAdvanced>'
+                f'<recordDestinationID>{destination}</recordDestinationID>'
+                f'<searchSetting type="MULTIPLE" logic="OR">'
+                f'<name>{html.escape(keyword, quote=False)}</name>'
+                f'<keyword>{html.escape(keyword, quote=False)}</keyword>'
+                f'<timeScope>{time_scope}</timeScope>'
+                f'<broadcastTypeScope>{broadcast_scope}</broadcastTypeScope>'
+                f'</searchSetting></object></xsrs>')
+
+    def prefrec_create(self, elements):
+        r = self.call("/X_PvrControl", PVR_TYPE, "X_CreatePrefRecSetting",
+                      [("Elements", elements), ("Format", "")])
+        return r.get("SearchSettingID", "")
+
+    def prefrec_update(self, elements, setting_id):
+        r = self.call("/X_PvrControl", PVR_TYPE, "X_UpdatePrefRecSetting",
+                      [("Elements", elements), ("Format", ""), ("SearchSettingID", setting_id)])
+        return r.get("SearchSettingID", "")
+
+    def prefrec_delete(self, setting_id):
+        self.call("/X_PvrControl", PVR_TYPE, "X_DeletePrefRecSetting", [("SearchSettingID", setting_id)])
+
+    # ---------- EPG ----------
+
+    def _epg_fetch_raw(self, wave):
+        fname = EPG_FILES[wave]
+        url = f"http://{self.host}:{self.epg_port}//{fname}"
+        with self.lock:
+            try:
+                status, raw = self._http(url, timeout=20)
+            except (urllib.error.URLError, socket.timeout, ConnectionError, OSError):
+                self._wol()
+                time.sleep(8)
+                status, raw = self._http(url, timeout=20)
+        if status != 200:
+            raise RecorderError(status, f"EPGファイルの取得に失敗: {fname}")
+        return raw
+
+    def epg_services(self, wave="TRD", refresh=False):
+        """{service_id(int): {"name": str, "programs": [...]}} — programs sorted by start."""
+        cached = self._epg.get(wave)
+        now = time.time()
+        if cached and not refresh and now - cached["loaded"] < EPG_TTL:
+            return cached["services"]
+        raw = self._epg_fetch_raw(wave)
+        services = self._epg_decode(raw)
+        self._epg[wave] = {"loaded": now, "services": services}
+        return services
+
+    @staticmethod
+    def _epg_decode(raw):
+        x = bytes(b ^ 0x9D for b in raw)
+        streams, pos = [], 0
+        while pos < len(x):
+            d = zlib.decompressobj()
+            data = d.decompress(x[pos:])
+            used = len(x) - pos - len(d.unused_data)
+            if used <= 0:
+                break
+            streams.append(data)
+            pos += used
+        services = {}
+        for rec in streams:
+            if rec[:4] != b"@SRV":
+                continue
+            service_id = _be16(rec, 8)
+            name_len = _be16(rec, 26)
+            name = _clean(rec[28:28 + name_len])
+            progs = []
+            p = 156
+            while p + 16 <= len(rec) and rec[p:p + 4] == b"@DAY":
+                block_len = _be32(rec, p + 8)
+                e, end = p + 16, p + block_len
+                while e + 12 <= end and rec[e:e + 4] == b"@EVT":
+                    event_len = _be16(rec, e + 8)
+                    if event_len < 28:
+                        break
+                    flags = rec[e + 10]
+                    start = datetime.fromtimestamp(_be32(rec, e + 16) - 32400, JST)
+                    endt = datetime.fromtimestamp(_be32(rec, e + 20) - 32400, JST)
+                    event_id = _be16(rec, e + 6)
+                    ref = None
+                    if (flags >> 6) & 1 and not (flags >> 5) & 1:
+                        ref = (_be16(rec, e + 24), _be16(rec, e + 26))
+                    else:
+                        t = e + 56
+                        # header be16s at +44..+54:
+                        # [title_len, desc_len, desc_off, detail_off, detail_len, total]
+                        title_len, desc_len = _be16(rec, e + 44), _be16(rec, e + 46)
+                        desc_off, detail_off = _be16(rec, e + 48), _be16(rec, e + 50)
+                        detail_len = _be16(rec, e + 52)
+                        title = _clean(rec[t:t + title_len]) if title_len else ""
+                        desc = _clean(rec[t + desc_off:t + desc_off + desc_len]) if desc_len else ""
+                        detail = _clean(rec[t + detail_off:t + detail_off + detail_len]) if detail_len else ""
+                        if detail.startswith("番組内容"):
+                            detail = detail[len("番組内容"):].lstrip("\n")
+                        progs.append({"sid": service_id, "eid": event_id,
+                                      "start": start.isoformat(), "end": endt.isoformat(),
+                                      "title": title, "desc": desc or detail,
+                                      "detail": detail, "ref": ref})
+                    e += event_len
+                p += block_len
+            progs.sort(key=lambda pr: pr["start"])
+            services[service_id] = {"name": name, "programs": progs}
+        return services
+
+    def epg_search(self, keyword, waves=("TRD", "BS", "CS"), limit=100, refresh=False):
+        kw = keyword.strip()
+        if not kw:
+            return []
+        now = datetime.now(JST)
+        hits = []
+        for wave in waves:
+            try:
+                services = self.epg_services(wave, refresh=refresh)
+            except RecorderError:
+                continue
+            for sid, svc in services.items():
+                for pr in svc["programs"]:
+                    if pr["ref"] or not pr["title"]:
+                        continue
+                    if kw in pr["title"] or kw in pr.get("desc", ""):
+                        hits.append({**pr, "wave": wave,
+                                     "serviceName": svc["name"],
+                                     "past": pr["start"] < now.isoformat()})
+        hits.sort(key=lambda h: h["start"])
+        future = [h for h in hits if not h["past"]]
+        return (future + [h for h in hits if h["past"]])[:limit]

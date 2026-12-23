@@ -1,0 +1,178 @@
+# RecWeb
+
+Sony BDZレコーダー（BDZ-ZW1700、動作確認済み）をLANから操作するためのWebアプリ。
+Python（標準ライブラリのみ）で動作するHTTPサーバーと、
+ブラウザ用フロントエンド（HTML/CSS/JavaScript）で構成されます。
+OSは問いません（Linux / macOS / Windows 等で動作）。
+他のPCからブラウザ（`http://<サーバーのIP>:8100`）で操作できます。
+
+本アプリは個人プロジェクトであり、ソニーグループおよびその関係会社とは
+提携・承認・関係がない非公式のものです。Sony、BDZなどの製品名・会社名は
+各社の商標または登録商標です。
+
+## 機能
+
+### ダッシュボード（予約）
+- 「⚠ 重複している予約」パネル（本体が重複状態と判定した予約＝conflictIDマーク付きのみを表示。
+  同時に録画可能な番組数までの時間重複は本体は正常と扱うため対象外。重複相手もマーク付きのみ）
+- 予約一覧・予約の詳細確認
+- 予約の削除／チェック選択しての削除
+- HDD空き容量の表示
+- お知らせの表示
+
+### 新規予約
+- 番組表（EPG）からの追従予約
+- キーワード検索＋検索結果からの追従予約（キーワード履歴の保持・再利用）
+- 日時指定予約
+- おまかせ・まる録ルールの表示・作成・編集・削除
+- 予約実行時の重複確認（重複している既存予約の一覧を表示し、続行／キャンセルを選択可）
+- 本体に拒否された場合（エラー830等）は「本体搭載のチューナー数を超える数の予約はできません。
+  重複している予約を削除してください。」と表示
+- 一覧上の予約済み表示（EPG・検索結果に「予約済」バッジ）
+- 一覧のヘッダークリックでソート
+
+### 録画タイトル
+- タイトル一覧・詳細・削除／選択しての削除
+- 視聴済否の表示（未視聴バッジ、最終視聴日時）
+- ヘッダークリックでソート
+- タイトル名の変更
+- 保護／保護解除（個別・グループまとめて）
+- タイトルグループ表示（本体のシリーズ単位のグループ化を近似。グループ単位で畳む/展開可、
+  グループまとめての保護・解除・削除）
+
+### 本体操作
+- Wake-on-LAN による電源ON（「電源ON」ボタン、および通信失敗時の自動 WoL＋再試行）
+
+## 動作要件
+
+- Python 3.9以上（標準ライブラリのみ。サードパーティ依存なし。OS不問）
+- 同一LAN上のBDZレコーダー（UPnP MediaServer対応、ポート64220）
+- 動作確認はBDZ-ZW1700でのみ実施（他のBDZモデルでの動作は未確認）
+- Wake-on-LANは標準のsocket（SO_BROADCAST）で送信するため、OS固形ツールは不要
+
+## 実行方法
+
+```sh
+cd recweb
+cp config.json.example config.json  # 設定ファイルを作成して編集（下記参照）
+python3 server.py
+# → http://0.0.0.0:8100 でリッスン
+```
+
+ブラウザで `http://<サーバーのIP>:8100` を開く。
+
+`server.py` の変更時はサーバーの再起動が必要。`static/` 配下の
+HTML/CSS/JSはリクエストごとにディスクから読み直されるため再起動不要。
+
+## 設定（config.json）
+
+`config.json` はgit管理外（環境依存の値を含む）です。
+`config.json.example` を `config.json` にコピーして編集してください。
+
+```json
+{
+  "host": "192.168.1.100",     // レコーダーのIPアドレス
+  "http_port": 8100,           // RecWebのリッスンポート
+  "client_name": "RecWeb",     // X-AV-Client-Infoの mn 値
+  "mac": "001122334455"        // レコーダーのMAC（Wake-on-LAN用）
+}
+```
+
+- `mac` が空の場合、レコーダーがオンライン時に本体のUPnP記述
+  （`description.xml` のUDN末尾12桁）から自動取得して `data/device.json` に保存する。
+- MACが未取得でも本体がオンラインなら通常機能は動作する（WoLのみ不可）。
+
+## セキュリティ上の注意
+
+- 本アプリは**認証がありません**。サーバーは `0.0.0.0:8100` でリッスンするため、
+  同一LAN内の誰でも予約の閲覧・削除・作成などができます。
+- **インターネットに公開しないでください**（ポートフォワード等は行わない）。
+  必要に応じてファイアウォールでアクセスを制限してください。
+
+## ファイル構成
+
+```
+recweb/
+├── server.py        # HTTPサーバー・API・グループ化ロジック（group_key）
+├── recorder.py      # BDZレコーダー操作用クラス（SOAP/EPG/WoL）
+├── config.json      # 設定（レコーダーIP・ポート・MAC）— git管理外
+├── config.json.example # 設定例（config.json へコピーして使用）
+├── static/
+│   ├── index.html   # 画面レイアウト
+│   ├── style.css    # スタイル
+│   └── app.js       # フロントエンドロジック
+└── data/            # 実行時データ（検索キーワード履歴など・git管理外）
+```
+
+## API一覧
+
+| メソッド | パス | 内容 |
+|---|---|---|
+| GET | /api/status | 本体状態・重複中の予約（本体マーク基準）※1・予約一覧・タイトル数・ディスク容量・お知らせ |
+| GET | /api/schedules | 予約一覧 |
+| GET | /api/schedule/{id} | 予約詳細 |
+| POST | /api/schedules/delete | 予約削除（ids指定・一括） |
+| POST | /api/reservations/check | 予約前の重複確認 |
+| POST | /api/reservations | 予約作成（追従・日時指定） |
+| GET | /api/channels | チャンネル一覧（wave別） |
+| GET | /api/epg/services | 番組表のサービス（ch）一覧 |
+| GET | /api/epg/days | 番組表の日付一覧 |
+| GET | /api/epg/programs | 指定日のprograms取得 |
+| GET | /api/epg/search | キーワードによるEPG検索 |
+| GET/POST | /api/keywords | 検索キーワード履歴の取得/追加 |
+| POST | /api/keywords/delete | キーワード履歴の削除 |
+| GET | /api/prefrec | おまかせ・まる録ルール一覧 |
+| POST | /api/prefrec | ルール作成 |
+| POST | /api/prefrec/update | ルール更新 |
+| POST | /api/prefrec/delete | ルール削除 |
+| GET | /api/titles | タイトル一覧（グループ名付き） |
+| POST | /api/titles/delete | タイトル削除（ids指定・一括） |
+| POST | /api/titles/update | タイトル更新（保護・名前） |
+| GET | /api/config | RecWeb設定（画質リスト・まる録条件など） |
+| POST | /api/wake | Wake-on-LAN送信＋起動待ち |
+
+## プロトコルメモ
+
+- 本体のUPnP MediaServer（TCP 64220）へSOAPアクションを送る。
+  リクエストヘッダに `X-AV-Client-Info: av=5.0; mn="RecWeb";` が必須。
+- 主なサービス:
+  - `X_ScheduledRecording`（/XSRS）— 予約CRUD、タイトル一覧/削除、重複一覧
+  - `X_PvrControl`（/X_PvrControl）— 電源状態など
+  - `ContentDirectory`（/DMSContentDirectory）— 録画メディアの参照
+- EPGは本体のHTTP（TCP 60151）から `EPG_<WAVE>EPG_FILE.dat` を取得し、
+  XOR 0x9D + zlib解凍した `@SRV/@DAY/@EVT` レコードを解析する。
+- 予約のEPG紐付きは `matchingId`（SI_PROGRAMID）の末尾フィールド＝イベントID。
+- 本体が電源オフ時、SOAP通信は自動でWoLパケット送信＋再試行（3回）する。
+- 予約の重複判定は本体の `conflictID`（非ゼロ＝重複状態のマーク）に従う。時間の重なりだけでは
+  本体は重複と判定しないことがある（同時に録画可能な番組数までの重なりは正常扱い）。
+  ※1 のパネルもこのマーク基準。
+
+※1 `/api/status` の `conflicts` は本体マーク付き予約のリスト
+（`[{id, title, start, partners: [{id, title, start}...]}]`。partners もマーク付きのみ）。
+
+## 参考文献・謝辞
+
+BDZレコーダーの制御プロトコル（RecBridge/SOAPアクション、EPGファイル形式）の解析には
+Hiroaki氏の以下のプロジェクト（MIT License）を参考にした。感謝いたします。：
+
+- https://github.com/hiroaki0923/bdzbridge
+
+本アプリはプロトコル仕様に基づく独立実装であり、同プロジェクトのソースコードの引用は含まない。
+
+## 既知の制限
+
+- タイトルのグループ名は本体のシリーズ情報をLAN APIが公開していないため、
+  タイトル書式（▼「▽・空白など）からのヒューリスティックによる近似。
+  実機のグループ名と完全には一致しない場合がある。
+- おまかせ・まる録の録画chフィルターはLAN経由では編集不可。
+- 毎日/毎週などの連続予約は、EPG上では元の1回分にのみ「予約済」バッジが付く。
+- 本体のチューナー数はLAN APIから取得できない（モデル名のみ公開）。予約の可否は
+  実際に試して判定し、本体に拒否されたら（エラー830）「本体搭載のチューナー数を超える数の
+  予約はできません。重複している予約を削除してください。」と表示する。
+- 書き込み系APIは実機での読み取り中心の検証（予約作成→重複409フローまで）。
+
+## ライセンス
+
+Copyright (c) 2026 wada203
+
+MIT License（https://opensource.org/licenses/MIT）
