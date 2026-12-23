@@ -1,7 +1,8 @@
 """RecWeb: LAN web app for Sony BDZ recorder control. Stdlib only.
 
 Run:  python3 server.py [config.json]
-Serves the SPA on 0.0.0.0:8100 (configurable) and proxies recorder APIs.
+Serves the SPA on bind_ip:http_port from config.json (default 0.0.0.0:8100)
+and proxies recorder APIs.
 """
 import json
 import os
@@ -589,8 +590,9 @@ def main():
     with open(CONFIG_PATH) as f:
         cfg = json.load(f)
     port = cfg.get("http_port", 8100)
-    httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print(f"RecWeb listening on 0.0.0.0:{port} (recorder {REC.host})", flush=True)
+    bind_ip = cfg.get("bind_ip", "0.0.0.0")
+    httpd = ThreadingHTTPServer((bind_ip, port), Handler)
+    print(f"RecWeb listening on {bind_ip}:{port} (recorder {REC.host})", flush=True)
     threading.Thread(target=REC.description, daemon=True).start()
     httpd.serve_forever()
 
