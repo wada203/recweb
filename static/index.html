@@ -4,7 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RecWeb — BDZ レコーダー操作</title>
-<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="favicon.ico">
+<script>
+// 相対パス解決のためURL末尾は"/"必須（サブパス配信: tailscale serve --set-path 等）
+if (!location.pathname.endsWith("/") && !location.pathname.includes(".")) location.replace(location.pathname + "/");
+</script>
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header>
@@ -189,6 +194,6 @@
 
 <div id="toast" class="toast" style="display:none"></div>
 
-<script src="/app.js"></script>
+<script src="app.js"></script>
 </body>
 </html>

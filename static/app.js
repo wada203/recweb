@@ -33,7 +33,8 @@ const state = {
 // ---------- helpers ----------
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
+  // 先頭"/"を外して相対指定にする（サブパス配信: tailscale serve --set-path 等でも動く）
+  const res = await fetch(path.replace(/^\//, ""), {
     method: opts.method || (opts.body ? "POST" : "GET"),
     headers: opts.body ? { "Content-Type": "application/json" } : undefined,
     body: opts.body ? JSON.stringify(opts.body) : undefined,
