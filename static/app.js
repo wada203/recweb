@@ -144,8 +144,10 @@ function renderHeader(st) {
     (st.power.playstatus && st.power.playstatus !== "Stopped" ? ` ・ 再生: ${st.power.playstatus}` : "");
   const wakeBtn = $("#btn-wake");
   if (wakeBtn) {
-    wakeBtn.disabled = !dev.mac || st.power.powerstatus === "PowerOn";
-    wakeBtn.title = dev.mac ? `Wake-on-LAN（MAC: ${dev.mac}）` : "MAC住所が未設定のため実行できません";
+    wakeBtn.disabled = st.power.powerstatus === "PowerOn";
+    wakeBtn.title = st.power.powerstatus === "PowerOn" ? "電源はONです"
+      : dev.mac ? `電源ON（スタンバイ中はSOAP、完全オフ時はWake-on-LAN MAC: ${dev.mac}）`
+      : "電源ON（完全オフ時のWake-on-LANにはMAC住所が必要ですが、未設定です）";
   }
   const disk = st.disk;
   const w = $("#disk-widget");
@@ -979,11 +981,11 @@ function init() {
   $("#btn-wake").onclick = async () => {
     const b = $("#btn-wake");
     b.disabled = true;
-    toast("Wake-on-LANパケットを送信しました。本体の起動を待っています（最大1分）…");
+    toast("本体の電源投入を指示しました。起動を待っています（最大2分）…");
     try {
       const r = await api("/api/wake", { method: "POST" });
-      if (r.online) { toast("本体が応答しました"); await loadStatus(); }
-      else toast("本体が起動しませんでした。本体側の「ネットワークスタンバイ」設定とMAC住所を確認してください", true);
+      if (r.online) { toast("本体の電源が入りました"); await loadStatus(); }
+      else toast("起動が完了しませんでした。本体の操作をご確認ください", true);
     } catch (e) { toast(e.message, true); }
     finally { b.disabled = false; }
   };

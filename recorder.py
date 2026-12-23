@@ -111,20 +111,38 @@ class Recorder:
                 pass
         return True
 
-    def wake_up(self, wait_sec=60):
-        """Send WoL magic packet and wait until the device accepts TCP connections."""
-        if not self.wol_mac:
-            raise RecorderError(0, "MAC住所が未設定のためWake-on-LANできません（config.jsonのmac設定か、オンライン時に本体へMAC取得を依頼してください）")
-        self._wol()
+    def power_status(self):
+        """powerstatus 文字列。本体到達不可なら '' 。"""
+        try:
+            return dict(re.findall(r"<(\w+)>([^<]*)</\1>", self.play_status())).get("powerstatus", "")
+        except (OSError, RecorderError):
+            return ""
+
+    def wake_up(self, wait_sec=120):
+        """本体を電源ONし、powerstatus が PowerOn になるまで待機する。
+
+        ネットワークスタンバイ中（PowerInternalOn、SOAP到達可）は
+        X_PowerControl(Operation=on) で直接電源を入れる（WoLは不要）。
+        完全オフ（到達不可）のときだけ Wake-on-LAN のマジックパケットを送る。
+        """
         deadline = time.time() + wait_sec
+        status = self.power_status()
+        if status:
+            if status != "PowerOn":
+                try:
+                    self.call("/X_PvrControl", PVR_TYPE, "X_PowerControl", [("Operation", "on")])
+                except RecorderError as e:
+                    if e.code != 803:  # 803: すでに電源ON
+                        raise
+        elif not self.wol_mac:
+            raise RecorderError(0, "MAC住所が未設定のためWake-on-LANできません（config.jsonのmac設定か、オンライン時に本体へMAC取得を依頼してください）")
+        # PowerOn になるまで待機（起動遷移中は powerstatus=PowerTransingOn）。
+        # WoLの再送は call() の接続失敗時リトライ（自動）に任せる。
         while time.time() < deadline:
-            try:
-                s = socket.create_connection((self.host, self.port), timeout=3)
-                s.close()
+            if self.power_status() == "PowerOn":
                 self._facts = None  # refetch on next status
                 return True
-            except OSError:
-                time.sleep(3)
+            time.sleep(5)
         return False
 
     def _soap_raw(self, control, stype, action, args, timeout=10):
