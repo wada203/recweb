@@ -20,7 +20,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from recorder import Recorder, RecorderError, TYPE_BY_WAVE
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# クロスプラットフォーム対応（Windows/Linux）
+# os.path.join を使用することで、各OSの適切なパス区切り文字が使用される
 CONFIG_PATH = os.path.join(HERE, "config.json")
+# 絶対パスに変換（cwdに依存しない）
+CONFIG_PATH = os.path.abspath(CONFIG_PATH)
 
 mcp = MCPServer("recweb")
 
@@ -386,3 +390,4 @@ def prefrec_delete(setting_id: str) -> dict:
 
 if __name__ == "__main__":
     mcp.run()  # stdio transport
+
