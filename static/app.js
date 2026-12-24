@@ -878,6 +878,8 @@ async function bulkDeleteTitles(ids) {
     else toast(`${okN} 件を削除しました`);
     fails.forEach(f => state.selTitles.delete(f.id));
     await loadTitles();
+    // 削除で空き容量が増えるため、ヘッダーのHDD表示も更新する
+    if (okN > 0) await loadStatus();
   } catch (e) { toast(e.message, true); }
 }
 
