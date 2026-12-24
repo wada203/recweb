@@ -67,6 +67,59 @@ def _clean(b):
     return _PUA.sub("", s).strip()
 
 
+def discover_host(timeout=6.0):
+    """SSDPでLAN内のBDZレコーダーを探し、IPアドレスを返す（見つからなければNone）。
+
+    239.255.255.250:1900 へ M-SEARCH（ST: MediaServer:1）を送り、応答の
+    description.xml を取得して本体を判定する（BDZ/Sonyレコーダーのサービス型
+    schemas-xsrs-org / schemas-s-bras-org、または机型名にBDZを含む）。
+    同一セグメント上の機器だけが対象。
+    """
+    msg = ("\r\n".join([
+        "M-SEARCH * HTTP/1.1",
+        "Host: 239.255.255.250:1900",
+        'Man: "ssdp:discover"',
+        "St: urn:schemas-upnp-org:device:MediaServer:1",
+        "MX: 3", "", "",
+    ])).encode("ascii")
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    except OSError:
+        return None
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.settimeout(1.0)
+    seen = set()
+    try:
+        sock.sendto(msg, ("239.255.255.250", 1900))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                data, addr = sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            m = re.search(r"LOCATION:\s*(\S+)", data.decode("utf-8", "replace"), re.IGNORECASE)
+            if not m:
+                continue
+            loc = m.group(1)
+            ip = addr[0]
+            if ip in seen:
+                continue
+            seen.add(ip)
+            try:
+                with urllib.request.urlopen(loc, timeout=2) as r:
+                    text = r.read(200000).decode("utf-8", "replace")
+            except OSError:  # HTTPError等もここに来る（URLErrorはOSErrorのサブクラス）
+                continue
+            if ("schemas-xsrs-org" in text or "schemas-s-bras-org" in text
+                    or "BDZ" in text):
+                return ip
+    finally:
+        sock.close()
+    return None
+
+
 class Recorder:
     def __init__(self, host, client_name="RecWeb", wol_mac=None):
         self.host = host
@@ -263,18 +316,41 @@ class Recorder:
 
     @classmethod
     def load(cls, config_path):
+        """config.json から読み出す。host 未設定時は data/device.json、
+        それでも無ければ SSDP 探索行い、見つけた host を device.json に記憶する
+        （mac の自動取得・記憶と同じ仕組み）。"""
         with open(config_path) as f:
             cfg = json.load(f)
-        host = cfg["host"]
-        mac = cfg.get("mac")
+        host = str(cfg.get("host") or "").strip()
+        mac = cfg.get("mac") or None
         dev_path = os.path.join(DATA, "device.json")
-        if not mac and os.path.exists(dev_path):
+        dev = {}
+        if os.path.exists(dev_path):
             try:
                 with open(dev_path) as f:
-                    mac = json.load(f).get("mac")
+                    dev = json.load(f)
             except (OSError, json.JSONDecodeError):
-                pass
-        return cls(host, cfg.get("client_name", "RecWeb"), mac)
+                dev = {}
+        if not mac:
+            mac = dev.get("mac") or None
+        source = "config.json"
+        if not host:
+            host = str(dev.get("host") or "").strip()
+            if host:
+                source = "data/device.json"
+                print(f"config.jsonにhostなし。data/device.jsonの値を使用: {host}", flush=True)
+        if not host:
+            print("config.jsonにhostなし。SSDPでレコーダーを探索します…", flush=True)
+            host = discover_host()
+            if not host:
+                raise RecorderError(0, "レコーダーが見つかりませんでした。本体の電源とネットワークを確認してください"
+                                       "（SSDP探索は同一セグメントのみ対象）。またはconfig.jsonにhostを設定してください。")
+            print(f"レコーダーを探索しました: {host}", flush=True)
+            source = "SSDP"
+        rec = cls(host, cfg.get("client_name", "RecWeb"), mac)
+        if source == "SSDP":
+            rec._save_cfg()  # 見つけたhostを data/device.json に記憶
+        return rec
 
     # ---------- XSRS: schedules ----------
 
@@ -481,7 +557,18 @@ class Recorder:
         with self.lock:
             try:
                 status, raw = self._http(url, timeout=20)
+            except urllib.error.HTTPError as e:
+                # 本体は応答している（HTTPエラー）。WoLも再試行も無意味なので行わない。
+                # 500は「ファイルまだ生成前」（再起動/再スキャン後・毎日深夜に作り直し）と観察された状態。
+                if e.code == 500:
+                    raise RecorderError(500, "本体が番組表ファイルをまだ生成していません（毎日深夜付近に自動生成されます）。少し時間をおいて再度お試しください。") from None
+                if e.code == 416:
+                    raise RecorderError(416, f"この種別のチャンネルは設定されていません: {fname}") from None
+                if e.code == 403:
+                    raise RecorderError(403, "クライアント機器の登録が必要です（本体側の登録状態をご確認ください）。") from None
+                raise RecorderError(e.code, f"EPGファイルの取得に失敗しました（HTTP {e.code}）: {fname}") from None
             except (urllib.error.URLError, socket.timeout, ConnectionError, OSError):
+                # 接続レベルの失敗のみ: WoLを送って再試行（本体完全オフ時を想定）
                 self._wol()
                 time.sleep(8)
                 status, raw = self._http(url, timeout=20)

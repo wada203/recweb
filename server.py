@@ -21,7 +21,12 @@ from recorder import (JST, DATA, Recorder, RecorderError, NotRegistered,  # noqa
 CONFIG_PATH = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
-REC = Recorder.load(CONFIG_PATH)
+try:
+    REC = Recorder.load(CONFIG_PATH)
+except RecorderError as e:
+    sys.exit(f"RecWeb: {e.desc}")
+except (OSError, json.JSONDecodeError) as e:
+    sys.exit(f"RecWeb: 設定ファイルの読み込みに失敗: {e}")
 
 # ---------- small JSON stores ----------
 
