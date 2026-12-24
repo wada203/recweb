@@ -928,9 +928,13 @@ function initTabs() {
     $$(".subpage").forEach(x => x.classList.remove("active"));
     t.classList.add("active");
     $(`#sub-${t.dataset.sub}`).classList.add("active");
-    if (t.dataset.sub === "prefrec" && !state.newInited) {
-      state.newInited = true;
-      initNewTab().catch(e => { state.newInited = false; toast(e.message, true); });
+    if (t.dataset.sub === "prefrec") {
+      if (!state.newInited) {
+        state.newInited = true;
+        initNewTab().catch(e => { state.newInited = false; toast(e.message, true); });
+      } else {
+        loadPrefrec().catch(e => toast(e.message, true));  // 毎回再読込（本体側の変更を追従）
+      }
     }
   });
 }
@@ -976,7 +980,17 @@ function init() {
   initTabs();
   initSortHandlers();
   $("#btn-refresh").onclick = async () => {
-    try { await loadStatus(); toast("更新しました"); } catch (e) { toast(e.message, true); }
+    try {
+      await loadStatus();
+      // 表示中のページの一覧も再読込（本体側での変更を反映）
+      const tab = $(".tab.active");
+      if (tab && tab.dataset.tab === "titles") await loadTitles();
+      else if (tab && tab.dataset.tab === "new") {
+        const sub = $(".subtab.active");
+        if (sub && sub.dataset.sub === "prefrec") await loadPrefrec();
+      }
+      toast("更新しました");
+    } catch (e) { toast(e.message, true); }
   };
   $("#btn-wake").onclick = async () => {
     const b = $("#btn-wake");
