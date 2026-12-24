@@ -5,6 +5,8 @@ Python（標準ライブラリのみ）で動作するHTTPサーバーと、
 ブラウザ用フロントエンド（HTML/CSS/JavaScript）で構成されます。
 OSは問いません（Linux / macOS / Windows 等で動作）。
 他のPCからブラウザ（`http://<サーバーのIP>:8100`）で操作できます。
+レコーダー操作をAIクライアント（Claude Code等）のツールとして公開する
+MCPサーバー（`mcp_server.py`）も同梱しています。
 
 本アプリは個人プロジェクトであり、ソニーグループおよびその関係会社とは
 提携・承認・関係がない非公式のものです。Sony、BDZなどの製品名・会社名は
@@ -52,6 +54,8 @@ OSは問いません（Linux / macOS / Windows 等で動作）。
 - 同一LAN上のBDZレコーダー（UPnP MediaServer対応、ポート64220）
 - 動作確認はBDZ-ZW1700でのみ実施（他のBDZモデルでの動作は未確認）
 - Wake-on-LANは標準のsocket（SO_BROADCAST）で送信するため、OS固形ツールは不要
+- MCPサーバー（`mcp_server.py`）はPython 3.10以上と `mcp` SDK が必要
+  （`requirements.txt` 参照。Webサーバー本体は上記の要件のみで動作）
 
 ## 実行方法
 
@@ -92,6 +96,52 @@ HTML/CSS/JSはリクエストごとにディスクから読み直されるため
   （`description.xml` のUDN末尾12桁）から自動取得して `data/device.json` に保存する。
 - MACが未取得でも本体がオンラインなら通常機能は動作する（WoLのみ不可）。
 
+## MCPサーバー（AIクライアント連携）
+
+`mcp_server.py` は、レコーダーの読み取り・書き込み操作をMCP
+（Model Context Protocol）ツールとして公開するサーバーです（stdio transport）。
+Claude Code などのAIクライアントから会話経由でレコーダー操作ができます。
+
+### セットアップ
+
+Webサーバー（`server.py`）は標準ライブラリのみですが、MCPサーバーは
+サードパーティの `mcp` SDK を使用します（Python 3.10以上）。
+仮想環境を作成してインストールしてください。
+
+```sh
+cd recweb
+python3 -m venv mcp-venv
+./mcp-venv/bin/pip install -r requirements.txt
+```
+
+`config.json`（上記参照）はWebサーバーと共用します。
+
+### Claude Code への登録
+
+ローカルスコープで登録する場合:
+
+```sh
+claude mcp add recweb -- /path/to/recweb/mcp-venv/bin/python /path/to/recweb/mcp_server.py
+```
+
+プロジェクトスコープ（`.mcp.json`）で登録する場合は、`.mcp.json.example` を
+`.mcp.json` にコピーしてパスを編集してください。
+
+### 提供するツール
+
+| 種別 | ツール |
+|---|---|
+| 読み取り | `status`（本体状態）・`schedules`（予約一覧）・`titles`（録画済み番組一覧）・`epg_search`（番組表検索）・`epg_channels`（チャンネル一覧）・`media_info`（HDD容量）・`prefrec_list`（おまかせ・まる録一覧） |
+| 書き込み | `wake`（電源ON）・`add_reservation`（予約作成）・`delete_reservation`（予約削除）・`delete_title`（録画済み番組の削除）・`update_title`（番組属性変更）・`prefrec_create` / `prefrec_update` / `prefrec_delete`（おまかせ・まる録の作成・変更・削除） |
+
+### 安全上の注意
+
+- 電源オフ／スタンバイへの操作は提供しません（電源ONのみ）。
+- 書き込み系ツールは本体の状態を実際に変更します。実行の可否は
+  クライアント側の承認フロー（permission）に委ねる設計です。
+- 認証はありません。同一LAN上のレコーダーを操作するものであるため、
+  Webサーバーと同様に信頼できる環境でのみ使用してください。
+
 ## セキュリティ上の注意
 
 - 本アプリは**認証がありません**。既定では `0.0.0.0:8100`（全インターフェース）で
@@ -106,8 +156,11 @@ HTML/CSS/JSはリクエストごとにディスクから読み直されるため
 recweb/
 ├── server.py        # HTTPサーバー・API・グループ化ロジック（group_key）
 ├── recorder.py      # BDZレコーダー操作用クラス（SOAP/EPG/WoL）
+├── mcp_server.py    # MCPサーバー（AIクライアント向けに操作をツール公開）
+├── requirements.txt # MCPサーバーの依存（mcp SDK）
 ├── config.json      # 設定（レコーダーIP・ポート・MAC）— git管理外
 ├── config.json.example # 設定例（config.json へコピーして使用）
+├── .mcp.json.example # MCPクライアント設定例（.mcp.json へコピーして使用）
 ├── static/
 │   ├── index.html   # 画面レイアウト
 │   ├── style.css    # スタイル
@@ -186,4 +239,4 @@ Hiroaki氏の以下のプロジェクト（MIT License）を参考にした。�
 
 Copyright (c) 2026 wada203
 
-MIT License（https://opensource.org/licenses/MIT）
+MIT License https://opensource.org/licenses/MIT

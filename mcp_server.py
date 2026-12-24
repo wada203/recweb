@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""RecWeb MCPサーバー。
+
+BDZレコーダーの読み取り・書き込み操作を recorder.py 経由でMCPツールとして公開する。
+書き込み系ツール（予約・録画番組・おまかせ・まる録・電源ON）は各docstringに影響を
+明記しており、実行の可否はクライアント側の承認フロー（permission）に任せる。
+電源オフ／スタンバイへの操作は提供しない（安全制約）。
+登録例（使うディレクトリから、ローカルスコープで）:
+    claude mcp add recweb -- /path/to/mcp-venv/bin/python /path/to/recweb/mcp_server.py
+"""
+import os
+import sys
+from contextlib import redirect_stdout
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+from recorder import Recorder, RecorderError, TYPE_BY_WAVE
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(HERE, "config.json")
+
+mcp = MCPServer("recweb")
+
+_REC = None
+_ERR = None
+
+
+def _get_rec():
+    """遅延読み込み。失敗内容は _ERR に入り、各ツール呼び出し時に
+    ToolError として送出される。"""
+    global _REC, _ERR
+    if _REC is None and _ERR is None:
+        try:
+            # load() は進行メッセージを stdout へ出力することがあるが、
+            # stdio transport では stdout が JSON-RPC 専用チャネルのため stderr へ向ける。
+            with redirect_stdout(sys.stderr):
+                _REC = Recorder.load(CONFIG_PATH)
+        except RecorderError as e:
+            _ERR = e.desc
+        except (OSError, ValueError) as e:
+            _ERR = f"config.jsonの読み込みに失敗: {e}"
+    return _REC
+
+
+def _require():
+    rec = _get_rec()
+    if rec is None:
+        raise ToolError(_ERR or "レコーダーの初期化に失敗しました")
+    return rec
+
+
+def _guard(fn):
+    """RecorderErrorをToolErrorへ変換する。
+
+    MCP SDKはToolError以外の例外を「クラッシュ」として扱い、クライアントには
+    「Error executing tool <name>」のみの汎用メッセージを返す（詳細はサーバー側の
+    トレースバックにしか残らない）。想定内の失敗は必ずToolErrorとして送出し、
+    メッセージをクライアントへ届けること。"""
+    try:
+        return fn()
+    except RecorderError as e:
+        raise ToolError(e.desc or f"本体がエラーを返しました（code={e.code}）") from None
+
+
+@mcp.tool()
+def status() -> dict:
+    """レコーダーの状態を取得: 電源状態・機器名・ファームウェア・MAC。
+    power は PowerOn（電源ON）/ PowerInternalOn（ネットワークスタンバイ）/ 到達不可。
+    本体が完全オフのときはWoLで起動を試みるため、応答まで時間がかかることがある。"""
+    rec = _require()
+
+    def work():
+        out = {}
+        p = rec.power_status()
+        out["power"] = p if p else "到達不可"
+        try:
+            name = rec.friendly()
+            if name:
+                out["deviceName"] = name
+        except (OSError, RecorderError):
+            pass
+        try:
+            f = rec.facts()
+        except (OSError, RecorderError):
+            f = None
+        if f:
+            out["firmware"] = f.get("firmware", "")
+            out["mac"] = f.get("mac", "")
+        return out
+
+    return _guard(work)
+
+
+@mcp.tool()
+def schedules(count: int = 50) -> list:
+    """予約一覧を取得（開始時刻の降順）。各要素は _id, title,
+    scheduledStartDateTime, scheduledDuration, channel 等を含む。"""
+    rec = _require()
+    return _guard(lambda: rec.schedule_list(count))
+
+
+@mcp.tool()
+def titles(count: int = 50) -> list:
+    """録画済み番組一覧を取得（録画開始時刻の降順）。
+    各要素は _id, title, scheduledStartDateTime 等を含む。"""
+    rec = _require()
+    return _guard(lambda: rec.title_list(None, count))
+
+
+@mcp.tool()
+def epg_search(keyword: str, limit: int = 30) -> list:
+    """番組表をキーワード検索（地上/BS/CS対象）。今後の放映分を先頭に返す。
+    各ヒットは start/end（JST ISO8601）, title, desc, serviceName, wave, sid/eid を含む。
+    注意: 番組表のデータは全角の英数字で表記されるため、半角のキーワード
+    （例: "AI"）ではほぼヒットしない。全角（例: "ＡＩ"）や日本語のキーワードで検索すること。"""
+    rec = _require()
+    return _guard(lambda: rec.epg_search(keyword, limit=limit))
+
+
+@mcp.tool()
+def epg_channels(wave: str = "TRD") -> list:
+    """番組表のチャンネル一覧を取得。wave: TRD=地上波, BS=BS, CS=CS。
+    serviceId（16進文字列）, name, 番組表内の番組数 programCount を返す。"""
+    rec = _require()
+
+    def work():
+        services = rec.epg_services(wave)
+        return [{"serviceId": f"0x{sid:04x}", "name": v["name"],
+                 "programCount": len(v["programs"])}
+                for sid, v in sorted(services.items())]
+
+    return _guard(work)
+
+
+@mcp.tool()
+def media_info() -> str:
+    """HDDの記録容量・残容量情報を取得（XMLテキストそのまま）。"""
+    rec = _require()
+    return _guard(lambda: rec.media_info())
+
+
+@mcp.tool()
+def prefrec_list() -> list:
+    """おまかせ・まる録（優先録画設定）の一覧を取得。"""
+    rec = _require()
+    return _guard(lambda: rec.prefrec_list())
+
+
+# ---------- 書き込み系 ----------
+# 以下は本体の状態を変更する。各docstringに影響を明記し、
+# 実行の可否はクライアント側の承認フローに任せる。
+
+
+@mcp.tool()
+def wake(wait_sec: int = 120) -> dict:
+    """【書き込み・電源系】本体を電源ONにする（電源ONのみ。電源オフ／スタンバイへの操作は提供しない）。
+
+    ネットワークスタンバイ中（PowerInternalOn）はSOAPで直接電源を入れる。
+    完全オフのときはWake-on-LANのマジックパケットを送って起動する
+    （MAC住所が未設定の場合はエラーになる）。
+    powerstatusがPowerOnになるまで最大wait_sec秒待機する。
+    返値のpoweredがTrueなら起動成功、Falseなら待機時間内にPowerOnに至らなかった。"""
+    rec = _require()
+    ok = _guard(lambda: rec.wake_up(wait_sec))
+    return {"powered": ok, "waitedSec": wait_sec}
+
+
+@mcp.tool()
+def add_reservation(title: str, start_iso: str, duration_sec: int, service_id: str | int,
+                    wave: str = "TRD", condition: str = "1", quality: int = 250,
+                    destination: str = "HDD", event_id: str | int | None = None) -> dict:
+    """【書き込み】録画予約を本体に追加する（本体の予約一覧に実エントリが追加される）。
+    既存予約と競合する場合でも予約は作成される（重複録画の可能性あり）。
+
+    title: 予約名。start_iso: 開始時刻（JSTの+09:00形式。例 "2026-12-25T19:00:00+09:00"）。
+    duration_sec: 録画時間（秒）。service_id: チャンネルID（数値または文字列。
+    epg_searchのsidのような10進、epg_channelsのserviceIdのような0x始まりの16進の両方可）。
+    wave: TRD=地上波, BS, CS。
+    condition: "1"=単発, "d"=毎日, "w1"〜"w7"=毎週月〜日。
+    event_id: epg_searchのeid（数値または10進文字列）を指定するとEPG番組に一致した予約になる。
+    quality: 画質モード（既定250）。destination: 記録先（既定HDD）。
+    作成に失敗した場合、エラーメッセージに重複している既存予約（名称・開始時刻・
+    チャンネル）を一覧表示し、競合の原因を特定できるようにする。
+    返値のcreatedが作成されたRecordScheduleID（delete_reservationに使う）。"""
+    rec = _require()
+
+    def work():
+        if not start_iso.endswith("+09:00"):
+            raise ToolError("開始時刻は+09:00形式で指定してください"
+                            "（例: 2026-12-25T19:00:00+09:00）")
+        try:
+            if isinstance(service_id, int):
+                sid = service_id
+            else:
+                s = service_id.strip()
+                sid = int(s, 16) if s.lower().startswith("0x") else int(s, 10)
+        except ValueError:
+            raise ToolError(f"service_idを解釈できません: {service_id!r}") from None
+        try:
+            eid = int(event_id) if event_id is not None else None
+        except (ValueError, TypeError):
+            raise ToolError(f"event_idを整数として解釈できません: {event_id!r}") from None
+        if wave not in TYPE_BY_WAVE:
+            raise ToolError(f"waveを解釈できません: {wave!r}"
+                            f"（{', '.join(TYPE_BY_WAVE)}のいずれか）")
+        elements = Recorder.build_elements(
+            title=title, start_iso=start_iso, duration_sec=duration_sec,
+            condition=condition, wave=wave, service_id=sid,
+            quality=quality, destination=destination,
+            event_id=eid)
+        # 競合チェックは行わない（常に作成を試みる）。失敗時のみ競合一覧を
+        # 照会してエラーメッセージに含める。
+        try:
+            rid = rec.create_reservation(elements)
+        except RecorderError as e:
+            try:
+                conf = rec.conflict_list(elements)
+            except RecorderError:
+                conf = []
+            if conf:
+                detail = "、".join(
+                    f"{c.get('title') or '?'}"
+                    f"（{(c.get('scheduledStartDateTime') or '')[:16]} "
+                    f"{(c.get('channel') or {}).get('serviceId') or '?'}）"
+                    for c in conf[:5])
+                desc = e.desc or f"本体がエラーを返しました（code={e.code}）"
+                raise ToolError(
+                    f"予約の作成に失敗しました: {desc}。"
+                    f"重複している既存予約: {detail}") from None
+            raise
+        return {"created": rid}
+
+    return _guard(work)
+
+
+@mcp.tool()
+def delete_reservation(sched_id: str) -> dict:
+    """【書き込み・破壊系】録画予約を本体から削除する（予約は取り消せない）。
+
+    sched_id: 予約ID（schedulesツールの結果の_idフィールド）。
+    本体自身が作成した予約（reservationCreatorID=1100）はIDが採番され直されることが
+    あるため、その場合はチャンネル＋開始時刻で特定して削除する。
+    返値のdeletedが削除された予約ID。"""
+    rec = _require()
+
+    def work():
+        latest = {s.get("_id"): s for s in rec.schedule_list()}
+        s = latest.get(sched_id)
+        if s is None:
+            raise RecorderError(804, "予約が見つかりません（既に削除された可能性）")
+        if s.get("reservationCreatorID") == "1100":
+            rid = rec.delete_reservation_by_match(
+                (s.get("channel") or {}).get("serviceId", ""),
+                s.get("scheduledStartDateTime", "")[:16])
+            return {"deleted": rid}
+        rec.delete_reservation(sched_id)
+        return {"deleted": sched_id}
+
+    return _guard(work)
+
+
+@mcp.tool()
+def delete_title(title_id: str) -> dict:
+    """【書き込み・破壊系】録画済み番組を本体のHDDから削除する（録画データは消えて復元できない）。
+
+    title_id: 番組ID（titlesツールの結果の_idフィールド）。
+    保護中の番組（エラー877）は削除できない。先にupdate_titleで
+    protected=Falseとして保護を解除すること。"""
+    rec = _require()
+
+    def work():
+        try:
+            rec.delete_title(title_id)
+        except RecorderError as e:
+            msg = {877: "保護中のため削除できません（update_titleでprotected=Falseに設定してください）",
+                   820: "タイトルが見つかりません（既に削除された可能性）"}.get(e.code, e.desc)
+            raise ToolError(msg or f"本体がエラーを返しました（code={e.code}）") from None
+        return {"deleted": title_id}
+
+    return _guard(work)
+
+
+@mcp.tool()
+def update_title(title_id: str, title: str | None = None, protected: bool | None = None,
+                 is_new: bool | None = None, marking: str | None = None) -> dict:
+    """【書き込み】録画済み番組の属性を変更する（タイトル・保護フラグ・新着フラグ・マーク）。
+
+    title_id: 番組ID（titlesツールの結果の_idフィールド）。
+    title: 新しいタイトル。protected: 保護フラグ（True=保護され削除できなくなる）。
+    is_new: 新着フラグ（True=未視聴扱い）。marking: マークID。
+    指定した項目のみ更新され、省略した項目は変わらない。"""
+    rec = _require()
+
+    def work():
+        elements = Recorder.build_title_update(
+            title_id, title=title, protected=protected, is_new=is_new, marking=marking)
+        rec.update_title(elements)
+        return {"updated": title_id}
+
+    return _guard(work)
+
+
+@mcp.tool()
+def prefrec_create(keyword: str, quality: int = 250, destination: str = "HDD",
+                   time_scope: str = "ALL", broadcast_scope: str = "ALL") -> dict:
+    """【書き込み】おまかせ・まる録（キーワード検索による自動録画）の条件を本体に作成する。
+
+    keyword: 検索キーワード。番組表は全角の英数字で表記されるため、
+    半角より全角（例: "ＡＩ"）や日本語のキーワードの方がヒットしやすい。
+    time_scope: 時間帯的条件（既定ALL=制限なし）。
+    broadcast_scope: 波向导限（既定ALL=制限なし）。quality: 画質モード（既定250）。
+    destination: 記録先（既定HDD）。
+    返値のcreatedが作成されたSearchSettingID
+    （prefrec_update／prefrec_deleteに使う）。"""
+    rec = _require()
+
+    def work():
+        elements = Recorder.build_prefrec_elements(
+            keyword=keyword, quality=quality, destination=destination,
+            time_scope=time_scope, broadcast_scope=broadcast_scope)
+        sid = rec.prefrec_create(elements)
+        return {"created": sid}
+
+    return _guard(work)
+
+
+@mcp.tool()
+def prefrec_update(setting_id: str, keyword: str | None = None, quality: int | None = None,
+                   destination: str | None = None, time_scope: str | None = None,
+                   broadcast_scope: str | None = None) -> dict:
+    """【書き込み】既存のおまかせ・まる録の条件を変更する（省略した項目は現値のまま）。
+
+    setting_id: 条件ID（prefrec_listの結果の_idフィールド）。
+    keyword: 検索キーワード。quality: 画質モード。destination: 記録先。
+    time_scope: 時間帯的条件。broadcast_scope: 波向导限。
+    注意: 本体の画面で作られた条件はAPIから編集できない場合があり、
+    その場合はエラーになる（その条件は本体の画面で編集すること）。
+    変更後にIDが採番され直されることがあるため、返値のnewIdも確認すること。"""
+    rec = _require()
+
+    def work():
+        cur = None
+        for o in rec.prefrec_list():
+            if o.get("_id") == setting_id:
+                cur = o
+                break
+        if cur is None:
+            raise RecorderError(892, "条件が見つかりません（本体側で変更・削除された可能性）")
+        elements = Recorder.build_prefrec_elements(
+            keyword=keyword if keyword is not None
+            else (cur.get("searchSetting") or {}).get("keyword", ""),
+            quality=quality if quality is not None
+            else int(cur.get("desiredQualityMode", "250") or 250),
+            destination=destination or cur.get("recordDestinationID", "HDD"),
+            time_scope=time_scope or "ALL",
+            broadcast_scope=broadcast_scope or "ALL",
+            setting_id=setting_id)
+        new_sid = rec.prefrec_update(elements, setting_id)
+        return {"updated": setting_id, "newId": new_sid}
+
+    return _guard(work)
+
+
+@mcp.tool()
+def prefrec_delete(setting_id: str) -> dict:
+    """【書き込み・破壊系】おまかせ・まる録の条件を本体から削除する（条件は取り消せない）。
+
+    setting_id: 条件ID（prefrec_listの結果の_idフィールド）。
+    条件が既に存在しない場合（エラー892）は成功として扱う（冪等）。"""
+    rec = _require()
+
+    def work():
+        try:
+            rec.prefrec_delete(setting_id)
+        except RecorderError as e:
+            if e.code == 892:  # 既に存在しない
+                return {"deleted": setting_id, "note": "条件は既に存在しませんでした"}
+            raise
+        return {"deleted": setting_id}
+
+    return _guard(work)
+
+
+if __name__ == "__main__":
+    mcp.run()  # stdio transport

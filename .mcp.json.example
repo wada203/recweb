@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "recweb": {
+      "command": "/path/to/recweb/mcp-venv/bin/python",
+      "args": ["/path/to/recweb/mcp_server.py"]
+    }
+  }
+}
