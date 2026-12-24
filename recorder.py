@@ -72,7 +72,7 @@ def discover_host(timeout=6.0):
 
     239.255.255.250:1900 へ M-SEARCH（ST: MediaServer:1）を送り、応答の
     description.xml を取得して本体を判定する（BDZ/Sonyレコーダーのサービス型
-    schemas-xsrs-org / schemas-s-bras-org、または机型名にBDZを含む）。
+    schemas-xsrs-org / schemas-s-bras-org、または機種名にBDZを含む）。
     同一セグメント上の機器だけが対象。
     """
     msg = ("\r\n".join([
