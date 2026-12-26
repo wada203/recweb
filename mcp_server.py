@@ -7,7 +7,14 @@ BDZレコーダーの読み取り・書き込み操作を recorder.py 経由でM
 電源オフ／スタンバイへの操作は提供しない（安全制約）。
 登録例（使うディレクトリから、ローカルスコープで）:
     claude mcp add recweb -- /path/to/mcp-venv/bin/python /path/to/recweb/mcp_server.py
+
+Streamable HTTPモード（--http。レコーダーと同一セグメントのPCで常駐させ、
+別PCのクライアントから http://<サーバーIP>:8400/mcp で接続する場合）:
+    /path/to/mcp-venv/bin/python /path/to/recweb/mcp_server.py --http --host 0.0.0.0 --port 8400
+    claude mcp add --transport http recweb http://<サーバーのIP>:8400/mcp
+認証はないため、バインド先は信頼できるネットワーク（LAN/tailnet）に限定すること。
 """
+import argparse
 import os
 import sys
 from contextlib import redirect_stdout
@@ -388,6 +395,26 @@ def prefrec_delete(setting_id: str) -> dict:
     return _guard(work)
 
 
+def main():
+    ap = argparse.ArgumentParser(description="RecWeb MCPサーバー（既定: stdio）")
+    ap.add_argument("--http", action="store_true",
+                    help="Streamable HTTPサーバーとして起動（既定はstdio）")
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="--http時のリッスン先（既定127.0.0.1＝ローカルのみ。"
+                         "別PCから接続する場合は0.0.0.0またはLAN/tailnet IPを指定）")
+    ap.add_argument("--port", type=int, default=8400,
+                    help="--http時のリッスンポート（既定8400）")
+    args = ap.parse_args()
+    if args.http:
+        # stdioモードと違いstdoutがJSON-RPC専用ではないが、起動メッセージは
+        # stderrへ出す（運用ログと混ざっても protocol を壊さないため）。
+        print(f"RecWeb MCP (streamable-http): http://{args.host}:{args.port}/mcp",
+              file=sys.stderr)
+        mcp.run(transport="streamable-http", host=args.host, port=args.port)
+    else:
+        mcp.run()  # stdio transport
+
+
 if __name__ == "__main__":
-    mcp.run()  # stdio transport
+    main()
 

@@ -102,7 +102,8 @@ HTML/CSS/JSはリクエストごとにディスクから読み直されるため
 ## MCPサーバー（AIクライアント連携）
 
 `mcp_server.py` は、レコーダーの読み取り・書き込み操作をMCP
-（Model Context Protocol）ツールとして公開するサーバーです（stdio transport）。
+（Model Context Protocol）ツールとして公開するサーバーです
+（stdio / Streamable HTTP のいずれかのtransportで動作）。
 Claude Code などのAIクライアントから会話経由でレコーダー操作ができます。
 
 ### セットアップ
@@ -135,6 +136,33 @@ claude mcp add recweb -- /path/to/recweb/mcp-venv/bin/python /path/to/recweb/mcp
 プロジェクトスコープ（`.mcp.json`）で登録する場合は、`.mcp.json.example` を
 `.mcp.json` にコピーしてパスを編集してください。
 
+### Streamable HTTPとして起動（リモートクライアント向け）
+
+既定はstdio（Claude Codeのセッションごとにプロセスが立つ）で動作します。
+Claude Codeを動かすPCと別のPCからレコーダーを操作したい場合や、
+複数クライアントで1つのインスタンスを共有したい場合は、
+Streamable HTTPサーバーとして起動できます。
+
+```sh
+/path/to/recweb/mcp-venv/bin/python /path/to/recweb/mcp_server.py \
+    --http --host 0.0.0.0 --port 8400
+# → http://<サーバーのIP>:8400/mcp でリッスン
+```
+
+クライアント側の登録:
+
+```sh
+claude mcp add --transport http recweb http://<サーバーのIP>:8400/mcp
+```
+
+- **レコーダーと同一セグメントのPC（webサーバーと同じPCなど）での実行を推奨**。
+  この場所ではSSDPによる自動探索が成功し、取得したIP／MACを `data/device.json`
+  に記憶します。MCPサーバーを動かすPCがレコーダーと別セグメントの場合、
+  自動探索で見つからないため `config.json` の `host` を明示してください。
+- 常駐プロセスになるため、systemdなどで運用してください。
+- `--host` の既定は `127.0.0.1`（ローカルのみ）。別PCからのアクセスを認めるには
+  `0.0.0.0` またはLAN/tailnetのIPを指定します（下記のセキュリティ上の注意参照）。
+
 ### 提供するツール
 
 | 種別 | ツール |
@@ -149,6 +177,9 @@ claude mcp add recweb -- /path/to/recweb/mcp-venv/bin/python /path/to/recweb/mcp
   クライアント側の承認フロー（permission）に委ねる設計です。
 - 認証はありません。同一LAN上のレコーダーを操作するものであるため、
   Webサーバーと同様に信頼できる環境でのみ使用してください。
+- Streamable HTTPモードも認証はありません — 書き込み系ツールがネットワーク経由で
+  到達可能になります。バインド先は信頼できるネットワーク（LAN/tailnet）に限定し、
+  インターネットへ公開しないでください。
 
 ## セキュリティ上の注意
 
