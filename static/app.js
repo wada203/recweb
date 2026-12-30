@@ -199,7 +199,25 @@ async function sendKey(key) {
     if (state.status && state.status.power) state.status.power.playstatus = r.playstatus;
     renderHeader(state.status);
     renderPlayback();
+    // 本体の状態遷移は非同期（続きから再生は数秒かけてPlayingになる）ため、
+    // 応答は遷移前の状態であることがある。遅れて再取得してUIを最新化する
+    refreshPlayState(2000);
+    refreshPlayState(6000);
   } catch (e) { toast(e.message, true); }
+}
+
+// 本体状態を遅延再取得して再生UIだけを更新する（コマンド後の非同期な状態遷移用）。
+// 画面全体では loadStatus() を再実行せず、電源・再生状態だけを更新する
+function refreshPlayState(delayMs) {
+  setTimeout(async () => {
+    try {
+      const st = await api("/api/status");
+      if (!state.status) return;
+      state.status.power = st.power;
+      renderHeader(state.status);
+      renderPlayback();
+    } catch (e) { /* 無視 — 次回の一括取得で補正される */ }
+  }, delayMs);
 }
 
 function renderNotices(notices) {
@@ -832,6 +850,8 @@ function titleRow(t, indent = false) {
       if (state.status && state.status.power) state.status.power.playstatus = r.playstatus;
       renderHeader(state.status);
       renderPlayback();
+      refreshPlayState(2000);   // 本体の状態遷移は非同期なので遅れて再取得
+      refreshPlayState(6000);
       toast(r.woken ? `電源ONして再生を開始しました: ${t.title}` : `再生を開始しました: ${t.title}`);
     } catch (e) { toast(e.message, true); }
     finally { pl.disabled = false; }
