@@ -170,8 +170,21 @@ claude mcp add --transport http recweb http://<サーバーのIP>:8400/mcp
 
 | 種別 | ツール |
 |---|---|
-| 読み取り | `status`（本体状態・再生状態）・`schedules`（予約一覧）・`titles`（録画済み番組一覧）・`epg_search`（番組表検索）・`epg_channels`（チャンネル一覧）・`media_info`（HDD容量）・`prefrec_list`（おまかせ・まる録一覧） |
+| 読み取り | `status`（本体状態・再生状態）・`schedules`（予約一覧）・`titles`（録画済み番組一覧）・`epg_search`（番組表検索: keyword/channel/日付）・`epg_detail`（1番組の全情報）・`epg_channels`（チャンネル一覧）・`media_info`（HDD容量）・`prefrec_list`（おまかせ・まる録一覧） |
 | 書き込み | `wake`（電源ON）・`play_title`（録画済み番組の再生）・`input_remote_key`（リモコンキー送信）・`add_reservation`（予約作成）・`delete_reservation`（予約削除）・`delete_title`（録画済み番組の削除）・`update_title`（番組属性変更）・`prefrec_create` / `prefrec_update` / `prefrec_delete`（おまかせ・まる録の作成・変更・削除） |
+
+### 番組表検索（epg_search / epg_detail）
+
+- `epg_search` の条件はすべて省略可ですが**少なくとも1つ必要**: `keyword`
+  （タイトル・説明文・番組詳細の部分一致）・`channel`（チャンネル名の部分一致、
+  例: 「日テレ」→ 日テレ１）・`date_from` / `date_to`（"YYYY-MM-DD"、期間と
+  重複する放映を返す。单日なら同日を両方指定）。全角/半角は正規化（NFKC）
+  されるため「日テレ1」のような半角入力でも一致します。今後の放映分を先に返します。
+- `keyword` は `detail`（番組詳細: 出演者・あらすじ等）も検索対象にするため、
+  詳細にのみ語が存在する番組（例: 出演者名での検索）を取りこぼしません。
+- MCP応答の `detail` は応答サイズを押さえるため先頭500字程度に切り詰められます。
+  全文は `epg_detail(sid, eid)` で取得します（sid/eidは検索結果の各ヒットに含まれます）。
+- Webアプリの検索（`/api/epg/search`）は従来どおり `detail` 全文を返します。
 
 ### 再生操作（実機検証済み）
 
@@ -250,7 +263,7 @@ recweb/
 | GET | /api/epg/services | 番組表のサービス（ch）一覧 |
 | GET | /api/epg/days | 番組表の日付一覧 |
 | GET | /api/epg/programs | 指定日のprograms取得 |
-| GET | /api/epg/search | キーワードによるEPG検索 |
+| GET | /api/epg/search | キーワードによるEPG検索（タイトル・説明文・番組詳細） |
 | GET/POST | /api/keywords | 検索キーワード履歴の取得/追加 |
 | POST | /api/keywords/delete | キーワード履歴の削除 |
 | GET | /api/prefrec | おまかせ・まる録ルール一覧 |
