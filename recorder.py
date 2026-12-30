@@ -34,7 +34,7 @@ TYPE_BY_WAVE = {"TRD": 2, "BS": 3, "CS": 4, "ADVBSD": 23, "ADVCS": 24}
 # 実機検証済み（BDZ-ZW1700, fw 34.008）のリモコンキー。本体はキー名を厳格検証
 # するため（未対応キーはエラー803）、検証済みのキーのみ送信する。Webサーバーと
 # MCPサーバーの共通定義。FFは連打で加速（PLAYで正常速度に戻る）、REPLAYは少し
-# 戻る（約-7秒）、FRは早戻し（約12倍速）、SKIPは約15〜17秒前進、BACKは停止。
+# 戻る（約-10秒）、FRは早戻し（約12倍速）、SKIPは約15〜17秒前進、BACKは停止。
 # Stopped状態でPLAYを送ると、最後に再生した録画をresumePointから再開する
 # （続きから再生。TitleIDは不要で「最後に再生したタイトル」専用）。
 REMOTE_KEYS = ("PLAY", "PAUSE", "PLAY_STOP", "FF", "REPLAY", "FR", "SKIP", "NEXT", "PREV", "BACK")

@@ -187,7 +187,7 @@ claude mcp add --transport http recweb http://<サーバーのIP>:8400/mcp
 - 停止・一時停止・早送り・巻き戻し等は `input_remote_key`（実機検証済み
   キーのみ送信可）:
   PLAY（再生／再開、Stopped状態では続きから再生）・PAUSE（一時停止）・
-  PLAY_STOP（停止）・FF（早送り、連打で加速）・REPLAY（少し戻る、約-7秒/回）・
+  PLAY_STOP（停止）・FF（早送り、連打で加速）・REPLAY（少し戻る、約-10秒/回）・
   FR（早戻し、約12倍速）・SKIP（約15〜17秒前進）・
   NEXT／PREV（チャプター間移動）・BACK（停止）。
   ※キー名は本体が厳格検証するため、推測名（REW等）はすべてエラー803です。
