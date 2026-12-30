@@ -35,6 +35,9 @@ MCPサーバー（`mcp_server.py`）も同梱しています。
 
 ### 録画タイトル
 - タイトル一覧・詳細・削除／選択しての削除
+- 再生（▶ 再生ボタン：本体に接続されたTVで再生、常に先頭から。必要に応じて
+  自動的に電源ON）。再生中はヘッダー下に操作バー（一時停止／再開・停止・早送り・
+  +15秒・前／次チャプター）を表示
 - 視聴済否の表示（未視聴バッジ、最終視聴日時）
 - ヘッダークリックでソート
 - タイトル名の変更
@@ -167,8 +170,34 @@ claude mcp add --transport http recweb http://<サーバーのIP>:8400/mcp
 
 | 種別 | ツール |
 |---|---|
-| 読み取り | `status`（本体状態）・`schedules`（予約一覧）・`titles`（録画済み番組一覧）・`epg_search`（番組表検索）・`epg_channels`（チャンネル一覧）・`media_info`（HDD容量）・`prefrec_list`（おまかせ・まる録一覧） |
-| 書き込み | `wake`（電源ON）・`add_reservation`（予約作成）・`delete_reservation`（予約削除）・`delete_title`（録画済み番組の削除）・`update_title`（番組属性変更）・`prefrec_create` / `prefrec_update` / `prefrec_delete`（おまかせ・まる録の作成・変更・削除） |
+| 読み取り | `status`（本体状態・再生状態）・`schedules`（予約一覧）・`titles`（録画済み番組一覧）・`epg_search`（番組表検索）・`epg_channels`（チャンネル一覧）・`media_info`（HDD容量）・`prefrec_list`（おまかせ・まる録一覧） |
+| 書き込み | `wake`（電源ON）・`play_title`（録画済み番組の再生）・`input_remote_key`（リモコンキー送信）・`add_reservation`（予約作成）・`delete_reservation`（予約削除）・`delete_title`（録画済み番組の削除）・`update_title`（番組属性変更）・`prefrec_create` / `prefrec_update` / `prefrec_delete`（おまかせ・まる録の作成・変更・削除） |
+
+### 再生操作（実機検証済み）
+
+録画番組の再生操作をMCPツールとして公開しています
+（BDZ-ZW1700・fw 34.008で実機検証）。
+
+- `play_title` は本体のHDMI出力で再生します。**再生は常に先頭から**
+  （Position指定は本体側で無効）。本体がスタンバイ／オフの場合は
+  自動的に電源ONしてから再生します。
+- **続きから再生**: Stopped状態で `PLAY` キーを送ると、最後に再生した
+  番組をresumePointから再開します（実機検証済み）。TitleIDは不要ですが、
+  任意のタイトル／任意の位置からの再開はできません。
+- 停止・一時停止・早送り・巻き戻し等は `input_remote_key`（実機検証済み
+  キーのみ送信可）:
+  PLAY（再生／再開、Stopped状態では続きから再生）・PAUSE（一時停止）・
+  PLAY_STOP（停止）・FF（早送り、連打で加速）・REPLAY（少し戻る、約-7秒/回）・
+  FR（早戻し、約12倍速）・SKIP（約15〜17秒前進）・
+  NEXT／PREV（チャプター間移動）・BACK（停止）。
+  ※キー名は本体が厳格検証するため、推測名（REW等）はすべてエラー803です。
+- `X_PlayControlTitle(Operation=stop)` は無効なため、停止はPLAY_STOPキーで
+  行います。録画途中の番組を停止しても、録画済みの部分はタイトルとして
+  残ります。
+- 同じ操作はWebアプリでも可能です（録画タイトル一覧の「▶ 再生」ボタン＋
+  再生操作バー: 再生中は一時停止・停止・早送り・巻き戻し等、停止中は
+  「▶ 続きから」を表示）。検証済みキーの定義はrecorder.pyの`REMOTE_KEYS`が
+  Web／MCPの共通定義です。
 
 ### 安全上の注意
 
@@ -231,6 +260,8 @@ recweb/
 | GET | /api/titles | タイトル一覧（グループ名付き） |
 | POST | /api/titles/delete | タイトル削除（ids指定・一括） |
 | POST | /api/titles/update | タイトル更新（保護・名前） |
+| POST | /api/play | 録画タイトルの再生（id指定。必要に応じ自動電源ON・常に先頭から再生） |
+| POST | /api/remote_key | リモコンキー送信（実機検証済みキーのみ: PLAY/PAUSE/PLAY_STOP/FF/REPLAY/FR/SKIP/NEXT/PREV/BACK） |
 | GET | /api/config | RecWeb設定（画質リスト・まる録条件など） |
 | POST | /api/wake | Wake-on-LAN送信＋起動待ち |
 
@@ -273,6 +304,11 @@ Hiroaki氏の以下のプロジェクト（MIT License）を参考にした。�
   実際に試して判定し、本体に拒否されたら（エラー830）「本体搭載のチューナー数を超える数の
   予約はできません。重複している予約を削除してください。」と表示する。
 - 書き込み系APIは実機での読み取り中心の検証（予約作成→重複409フローまで）。
+- 続きから再生は「最後に再生したタイトル」のみ可能（任意タイトルの任意の
+  位置からの再開はLAN経由では不可、実機検証済み）。
+- ライブチャンネルの切り替え（`X_ChangeLiveCh`）は効きません
+  （200を返すだけ、実機検証済み）。チャンネル一覧の取得
+  （`X_GetLiveChList`）は正常に動作します。
 
 ## ライセンス
 

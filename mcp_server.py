@@ -2,8 +2,9 @@
 """RecWeb MCPサーバー。
 
 BDZレコーダーの読み取り・書き込み操作を recorder.py 経由でMCPツールとして公開する。
-書き込み系ツール（予約・録画番組・おまかせ・まる録・電源ON）は各docstringに影響を
-明記しており、実行の可否はクライアント側の承認フロー（permission）に任せる。
+書き込み系ツール（予約・録画番組・おまかせ・まる録・電源ON・再生操作）は
+各docstringに影響を明記しており、実行の可否はクライアント側の承認フロー
+（permission）に任せる。
 電源オフ／スタンバイへの操作は提供しない（安全制約）。
 登録例（使うディレクトリから、ローカルスコープで）:
     claude mcp add recweb -- /path/to/mcp-venv/bin/python /path/to/recweb/mcp_server.py
@@ -24,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from recorder import Recorder, RecorderError, TYPE_BY_WAVE
+from recorder import REMOTE_KEYS, Recorder, RecorderError, TYPE_BY_WAVE
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # クロスプラットフォーム対応（Windows/Linux）
@@ -78,15 +79,26 @@ def _guard(fn):
 
 @mcp.tool()
 def status() -> dict:
-    """レコーダーの状態を取得: 電源状態・機器名・ファームウェア・MAC。
+    """レコーダーの状態を取得: 電源状態・再生状態・機器名・ファームウェア・MAC。
     power は PowerOn（電源ON）/ PowerInternalOn（ネットワークスタンバイ）/ 到達不可。
+    playstatus は再生状態（Playing / Paused / Stopped / Transitioning 等）、
+    position は再生位置（秒）。再生していないときは省略されることがある。
     本体が完全オフのときはWoLで起動を試みるため、応答まで時間がかかることがある。"""
     rec = _require()
 
     def work():
         out = {}
-        p = rec.power_status()
+        try:
+            info = rec.play_info()
+        except (OSError, RecorderError):
+            info = {}
+        p = info.get("powerstatus", "")
         out["power"] = p if p else "到達不可"
+        if info.get("playstatus"):
+            out["playstatus"] = info["playstatus"]
+        pos = info.get("position", "")
+        if pos:
+            out["position"] = int(pos) if pos.isdigit() else pos
         try:
             name = rec.friendly()
             if name:
@@ -177,6 +189,90 @@ def wake(wait_sec: int = 120) -> dict:
     rec = _require()
     ok = _guard(lambda: rec.wake_up(wait_sec))
     return {"powered": ok, "waitedSec": wait_sec}
+
+
+# 実機検証済み（BDZ-ZW1700, fw 34.008）のリモコンキーはrecorder.pyの
+# REMOTE_KEYS（Webサーバーと共通）を参照する。本体はキー名を厳格検証するため
+# （未対応キーはエラー803）、検証済みのキーのみ受け付ける。
+
+
+@mcp.tool()
+def play_title(title_id: str) -> dict:
+    """【書き込み】録画済み番組を本体のHDMI出力で再生する
+    （本体に接続されたTVで再生される）。
+
+    title_id: 番組ID（titlesツールの結果の_idフィールド）。
+    必要に応じて本体の電源を自動でONにする（ネットワークスタンバイ中は
+    SOAPで電源ON、完全オフならWoLで起動し、PowerOnになるまで待機して
+    から再生する）。
+    注意: 再生は常に先頭から始まる（Position指定は本体側で無効）。
+    続きから再生（前回の続き位置からの再開）は、Stopped状態で
+    input_remote_key("PLAY") を行うこと（最後に再生した番組のみ）。
+    一時停止・停止・早送り等は input_remote_key ツールで行う。
+    返値: played=再生を開始した番組ID、woken=電源ONの自動実行の有無、
+    playstatus=再生状態、position=再生位置（秒）。"""
+    rec = _require()
+
+    def work():
+        woken = False
+        if rec.power_status() != "PowerOn":
+            if not rec.wake_up():
+                raise ToolError("電源ON待機がタイムアウトしました。"
+                                "wakeツールのwait_secを大きくして再試行してください。")
+            woken = True
+        try:
+            rec.play_title(title_id)
+        except RecorderError as e:
+            if e.code == 820:
+                raise ToolError("タイトルが見つかりません"
+                                "（titlesツールの_idを確認してください）") from None
+            raise
+        try:
+            info = rec.play_info()
+        except (OSError, RecorderError):
+            info = {}
+        pos = info.get("position", "")
+        return {"played": title_id, "woken": woken,
+                "playstatus": info.get("playstatus", ""),
+                "position": int(pos) if pos.isdigit() else pos}
+
+    return _guard(work)
+
+
+@mcp.tool()
+def input_remote_key(key: str) -> dict:
+    """【書き込み】リモコンキーを本体に送信する
+    （再生中の停止・一時停止・早送り等に使用）。
+
+    key（実機検証済み。大文字小文字は問わない）:
+      PLAY=再生／再開（Stopped状態では最後に再生した番組を
+      続きの位置から再開）、PAUSE=一時停止、PLAY_STOP=停止、
+      FF=早送り（連打で加速、PLAYで正常速度に復帰）、
+      REPLAY=少し戻る（約-7秒）、FR=早戻し（約12倍速）、
+      SKIP=約15〜17秒前進、NEXT=チャプター次へ、PREV=チャプター前へ、BACK=停止。
+    注意: 未対応のキー名的な場合はエラー803になる。
+    電源OFF／ネットワークスタンバイ中は送信できない
+    （先にwakeまたはplay_titleを実行すること）。
+    返値: key=送信したキー、playstatus=送信後の再生状態。"""
+    rec = _require()
+    k = key.strip().upper()
+    if k not in REMOTE_KEYS:
+        raise ToolError(f"keyを解釈できません: {key!r}"
+                        f"（有効なキー: {', '.join(REMOTE_KEYS)}）")
+
+    def work():
+        p = rec.power_status()
+        if p != "PowerOn":
+            raise ToolError(f"本体の電源状態が「{p or '到達不可'}」のため送信できません。"
+                            "先にwake（またはplay_title）を実行してください。")
+        _guard(lambda: rec.input_remote_key(k))
+        try:
+            info = rec.play_info()
+        except (OSError, RecorderError):
+            info = {}
+        return {"key": k, "playstatus": info.get("playstatus", "")}
+
+    return _guard(work)
 
 
 @mcp.tool()

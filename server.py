@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from recorder import (JST, DATA, Recorder, RecorderError, NotRegistered,  # noqa: E402
-                      QUALITIES, CONDITIONS, WAVE_BY_TYPE)
+                      REMOTE_KEYS, QUALITIES, CONDITIONS, WAVE_BY_TYPE)
 
 CONFIG_PATH = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -341,6 +341,41 @@ def api_update_title(body):
     return {"ok": True}
 
 
+def api_play(title_id):
+    """録画タイトルを本体のHDMI出力で再生する（常に先頭から）。
+    本体がスタンバイ／オフの場合は自動的に電源ONしてから再生する。"""
+    if not title_id:
+        raise RecorderError(402, "タイトルが指定されていません")
+    woken = False
+    if REC.power_status() != "PowerOn":
+        if not REC.wake_up():
+            raise RecorderError(880, "電源ON待機がタイムアウトしました。「電源ON」ボタンで起動后再試行してください")
+        woken = True
+    try:
+        REC.play_title(title_id)
+    except RecorderError as e:
+        if e.code == 820:
+            raise RecorderError(820, "タイトルが見つかりません（削除済みの可能性）") from None
+        raise
+    info = REC.play_info()
+    return {"played": title_id, "woken": woken, "playstatus": info.get("playstatus", "")}
+
+
+def api_remote_key(key):
+    """リモコンキーを送信する（実機検証済みキーのみ受け付ける）。
+    再生中の停止・一時停止・早送り・巻き戻し等に使用。Stopped状態で
+    PLAY を送ると、最後に再生した録画を続きの位置から再開する。"""
+    k = (key or "").strip().upper()
+    if k not in REMOTE_KEYS:
+        raise RecorderError(402, f"キーを解釈できません: {key!r}（有効なキー: {', '.join(REMOTE_KEYS)}）")
+    p = REC.power_status()
+    if p != "PowerOn":
+        raise RecorderError(880, f"本体の電源状態が「{p or '到達不可'}」のため送信できません。先に電源ONしてください")
+    REC.input_remote_key(k)
+    info = REC.play_info()
+    return {"key": k, "playstatus": info.get("playstatus", "")}
+
+
 def api_prefrec_create(body):
     elements = REC.build_prefrec_elements(
         keyword=body.get("keyword", ""),
@@ -566,6 +601,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, api_delete_titles(self._json_body().get("ids", [])))
         if method == "POST" and path == "/api/titles/update":
             return self._send(200, api_update_title(self._json_body()))
+        if method == "POST" and path == "/api/play":
+            return self._send(200, api_play(self._json_body().get("id", "")))
+        if method == "POST" and path == "/api/remote_key":
+            return self._send(200, api_remote_key(self._json_body().get("key", "")))
         if method == "GET" and path == "/api/config":
             return self._send(200, {"qualities": QUALITIES, "conditions": CONDITIONS,
                                     "clientName": REC.client})

@@ -129,6 +129,7 @@ async function loadStatus() {
   state.schedules = st.schedules;
   state.conflicts = st.conflicts;
   renderHeader(st);
+  renderPlayback();
   renderNotices(st.notices);
   renderSchedules();
   if (state.epgPrograms.length && state.epgCtx) renderEpgPrograms();
@@ -161,6 +162,44 @@ function renderHeader(st) {
     w.appendChild(bar);
     w.appendChild(el("span", {}, `${disk.freePct}%`));
   }
+}
+
+function playStatus() {
+  return (state.status && state.status.power && state.status.power.playstatus) || "";
+}
+
+// 再生操作バーの表示切り替え（本体の電源が入っているとき表示。
+// 再生中・一時停止中・早送り中は操作ボタン、停止中は続きから再生ボタン）
+function renderPlayback() {
+  const bar = $("#playback-bar");
+  if (!bar) return;
+  const power = (state.status && state.status.power && state.status.power.powerstatus) || "";
+  const ps = playStatus();
+  const active = ps === "Playing" || ps === "Paused" || ps === "Transitioning";
+  const visible = active || (power === "PowerOn" && ps === "Stopped");
+  bar.style.display = visible ? "" : "none";
+  if (!visible) return;
+  $("#pb-label").textContent = active ? "本体で再生中:" : "本体停止中:";
+  $("#pb-resume").style.display = active ? "none" : "";
+  ["#pb-toggle", "#pb-stop", "#pb-replay", "#pb-fr", "#pb-ff",
+   "#pb-skip", "#pb-prev", "#pb-next"]
+    .forEach((sel) => { $(sel).style.display = active ? "" : "none"; });
+  if (!active) { $("#pb-state").textContent = ""; return; }
+  const btn = $("#pb-toggle");
+  if (ps === "Playing") btn.textContent = "一時停止";
+  else if (ps === "Paused") btn.textContent = "再開";
+  else btn.textContent = "正常速度";  // Transitioning（早送り中）
+  $("#pb-state").textContent =
+    ps === "Playing" ? "（再生中）" : ps === "Paused" ? "（一時停止中）" : "（早送り中）";
+}
+
+async function sendKey(key) {
+  try {
+    const r = await api("/api/remote_key", { body: { key } });
+    if (state.status && state.status.power) state.status.power.playstatus = r.playstatus;
+    renderHeader(state.status);
+    renderPlayback();
+  } catch (e) { toast(e.message, true); }
 }
 
 function renderNotices(notices) {
@@ -783,7 +822,22 @@ function titleRow(t, indent = false) {
   watchedTd.textContent = t.watched ? `視聴済み${t.lastPlayback ? "（" + fmtStart(t.lastPlayback) + "）" : ""}` : "未視聴";
   tr.appendChild(watchedTd);
   const actTd = el("td");
-  const pb = el("button", { class: "btn small", title: "保護の切り替え" }, t.protected ? "保護解除" : "保護");
+  const pl = el("button", { class: "btn small", title: "本体に接続されたTVで再生します（常に先頭から）" }, "▶ 再生");
+  pl.onclick = async () => {
+    if (!state.status || !state.status.power || state.status.power.powerstatus !== "PowerOn")
+      toast("本体の電源を入れています（最大2分かかります）…");
+    pl.disabled = true;
+    try {
+      const r = await api("/api/play", { body: { id: t.id } });
+      if (state.status && state.status.power) state.status.power.playstatus = r.playstatus;
+      renderHeader(state.status);
+      renderPlayback();
+      toast(r.woken ? `電源ONして再生を開始しました: ${t.title}` : `再生を開始しました: ${t.title}`);
+    } catch (e) { toast(e.message, true); }
+    finally { pl.disabled = false; }
+  };
+  actTd.appendChild(pl);
+  const pb = el("button", { class: "btn small", style: "margin-left:4px", title: "保護の切り替え" }, t.protected ? "保護解除" : "保護");
   pb.onclick = async () => {
     try {
       await api("/api/titles/update", { body: { id: t.id, protected: !t.protected } });
@@ -1065,6 +1119,15 @@ function init() {
   $("#titles-grouped").onchange = e => { state.grouped = e.target.checked; renderTitles(); };
   $("#titles-filter").onchange = e => { state.titlesFilter = e.target.value; renderTitles(); };
   $("#titles-search").addEventListener("input", e => { state.titlesSearch = e.target.value; renderTitles(); });
+  $("#pb-resume").onclick = () => sendKey("PLAY");
+  $("#pb-toggle").onclick = () => sendKey(playStatus() === "Playing" ? "PAUSE" : "PLAY");
+  $("#pb-stop").onclick = () => sendKey("PLAY_STOP");
+  $("#pb-replay").onclick = () => sendKey("REPLAY");
+  $("#pb-fr").onclick = () => sendKey("FR");
+  $("#pb-ff").onclick = () => sendKey("FF");
+  $("#pb-skip").onclick = () => sendKey("SKIP");
+  $("#pb-prev").onclick = () => sendKey("PREV");
+  $("#pb-next").onclick = () => sendKey("NEXT");
 
   api("/api/config").then(c => { state.config = c; }).catch(() => {});
   loadStatus().catch(e => toast(`接続失敗: ${e.message}`, true));

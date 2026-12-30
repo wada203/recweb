@@ -18,6 +18,10 @@ header { display: flex; align-items: center; gap: 16px; padding: 10px 16px;
 .notice.recording { background: #e3f2fd; border-left: 4px solid #2196f3; }
 .notice.info { background: #eceff1; border-left: 4px solid #90a4ae; }
 
+.playback-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+                padding: 8px 16px; background: #e3f2fd; border-left: 4px solid #2196f3;
+                border-bottom: 1px solid #bbdefb; font-size: 13px; }
+
 .tabs { display: flex; gap: 4px; padding: 8px 16px 0; background: #fff; border-bottom: 1px solid #ddd; }
 .tab { padding: 10px 20px; border: none; background: none; cursor: pointer; font-size: 15px;
        border-bottom: 3px solid transparent; color: #555; }
