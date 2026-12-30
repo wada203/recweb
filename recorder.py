@@ -198,11 +198,17 @@ class Recorder:
         elif not self.wol_mac:
             raise RecorderError(0, "MAC住所が未設定のためWake-on-LANできません（config.jsonのmac設定か、オンライン時に本体へMAC取得を依頼してください）")
         # PowerOn になるまで待機（起動遷移中は powerstatus=PowerTransingOn）。
-        # WoLの再送は call() の接続失敗時リトライ（自動）に任せる。
+        # power_status は高速パス（失敗時に WoL を送らない）になったため、
+        # 到達不可のときはここで明示的に WoL を送り・再送する。
+        if not status:
+            self._wol()
         while time.time() < deadline:
-            if self.power_status() == "PowerOn":
+            s = self.power_status()
+            if s == "PowerOn":
                 self._facts = None  # refetch on next status
                 return True
+            if not s:  # まだ到達不可 → WoL 再送
+                self._wol()
             time.sleep(5)
         return False
 
@@ -220,19 +226,25 @@ class Recorder:
         except urllib.error.HTTPError as e:
             return e.code, e.read()
 
-    def call(self, control, stype, action, args, timeout=10):
+    def call(self, control, stype, action, args, timeout=10, fast=False):
         """One logical call, retried with WoL when the device is asleep/offline.
 
+        fast=True (read-only status queries): 2 attempts x 3s timeout, no WoL,
+        no backoff sleep — gives up in ~6s when the device is unreachable instead
+        of ~41s. Write operations keep the full retry+WoL behavior.
+
         Returns dict of response output arguments (Result kept as raw text)."""
+        attempts, tout = (2, 3) if fast else (3, timeout)
         last = None
-        for attempt in range(3):
+        for attempt in range(attempts):
             with self.lock:
                 try:
-                    status, raw = self._soap_raw(control, stype, action, args, timeout)
+                    status, raw = self._soap_raw(control, stype, action, args, tout)
                 except (urllib.error.URLError, socket.timeout, ConnectionError, OSError) as e:
                     last = e
-                    self._wol()
-                    time.sleep(8 if attempt == 0 else 3)
+                    if not fast:
+                        self._wol()
+                        time.sleep(8 if attempt == 0 else 3)
                     continue
             if status == 403:
                 raise NotRegistered()
@@ -242,7 +254,8 @@ class Recorder:
                 if m:
                     raise RecorderError(int(m.group(1)), m.group(2))
                 last = RecorderError(status, text[:200])
-                time.sleep(random.uniform(0.5, 1.0))
+                if not fast:
+                    time.sleep(random.uniform(0.5, 1.0))
                 continue
             # success: collect output args
             out = {}
@@ -289,8 +302,8 @@ class Recorder:
             return self._facts
         with self.lock:
             try:
-                fw = self.call("/X_PvrControl", PVR_TYPE, "X_GetFirmwareVersion", [])
-                ip = self.call("/X_PvrControl", PVR_TYPE, "X_GetPrivateIp", [])
+                fw = self.call("/X_PvrControl", PVR_TYPE, "X_GetFirmwareVersion", [], fast=True)
+                ip = self.call("/X_PvrControl", PVR_TYPE, "X_GetPrivateIp", [], fast=True)
             except RecorderError:
                 return None
         result = html.unescape(ip.get("Result", ""))
@@ -309,7 +322,7 @@ class Recorder:
         return self._facts
 
     def play_status(self):
-        r = self.call("/X_PvrControl", PVR_TYPE, "X_GetPlayStatus", [])
+        r = self.call("/X_PvrControl", PVR_TYPE, "X_GetPlayStatus", [], fast=True)
         return html.unescape(r.get("Result", ""))
 
     def play_info(self):
@@ -427,7 +440,7 @@ class Recorder:
         while True:
             r = self.call("/XSRS", XSRS_TYPE, "X_GetRecordScheduleList",
                           [("SearchCriteria", ""), ("StartingIndex", start), ("RequestedCount", min(count, 200)),
-                           ("SortCriteria", "-scheduledStartDateTime"), ("Filter", "*")])
+                           ("SortCriteria", "-scheduledStartDateTime"), ("Filter", "*")], fast=True)
             items = self.parse_items(r.get("Result", ""))
             out += items
             total = int(r.get("TotalMatches", "0") or 0)
@@ -492,7 +505,7 @@ class Recorder:
             r = self.call("/XSRS", XSRS_TYPE, "X_GetTitleList",
                           [("SearchCriteria", criteria), ("StartingIndex", start),
                            ("RequestedCount", min(count, 200)),
-                           ("SortCriteria", "-scheduledStartDateTime"), ("Filter", "*")])
+                           ("SortCriteria", "-scheduledStartDateTime"), ("Filter", "*")], fast=True)
             items = self.parse_items(r.get("Result", ""))
             out += items
             total = int(r.get("TotalMatches", "0") or 0)
@@ -521,7 +534,7 @@ class Recorder:
         self.call("/XSRS", XSRS_TYPE, "X_UpdateTitle", [("Elements", elements)])
 
     def media_info(self, destination="HDD"):
-        r = self.call("/X_PvrControl", PVR_TYPE, "X_GetMediaInfo", [("recordDestinationID", destination)])
+        r = self.call("/X_PvrControl", PVR_TYPE, "X_GetMediaInfo", [("recordDestinationID", destination)], fast=True)
         return html.unescape(r.get("Result", ""))
 
     # ---------- channels ----------
@@ -546,7 +559,7 @@ class Recorder:
     def prefrec_list(self):
         r = self.call("/X_PvrControl", PVR_TYPE, "X_GetPrefRecSettingList",
                       [("SearchCriteria", ""), ("Filter", "*"), ("StartingIndex", 0),
-                       ("RequestedCount", 200), ("SortCriteria", ""), ("Format", "")])
+                       ("RequestedCount", 200), ("SortCriteria", ""), ("Format", "")], fast=True)
         return self.parse_items(r.get("Result", ""))
 
     @staticmethod
