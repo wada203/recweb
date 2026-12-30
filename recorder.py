@@ -12,6 +12,7 @@ import socket
 import struct
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -685,10 +686,30 @@ class Recorder:
             services[service_id] = {"name": name, "programs": progs}
         return services
 
-    def epg_search(self, keyword, waves=("TRD", "BS", "CS"), limit=100, refresh=False):
-        kw = keyword.strip()
-        if not kw:
-            return []
+    def epg_search(self, keyword="", channel="", date_from="", date_to="",
+                   waves=("TRD", "BS", "CS"), limit=100, refresh=False):
+        """EPG検索。条件はすべて省略可（少なくとも1つ必要。全部空なら[]を返す）。
+
+        keyword: タイトル/desc/detail の部分一致（両側をNFKC正規化し全角/半角を吸収）。
+        channel: チャンネル名の部分一致（同様に正規化。例: "日テレ" → 日テレ１）。
+        date_from/date_to: "YYYY-MM-DD"。期間と重複する放映を返す（date_to当日も含む）。
+        今後の放映分を先頭に、続いて過去分を limit 本切り抜きで返す。"""
+        kw = unicodedata.normalize("NFKC", keyword or "").strip()
+        ch = unicodedata.normalize("NFKC", channel or "").strip()
+        if not (kw or ch or date_from or date_to):
+            return []  # 8日分の番組表フルダンプを防止
+        d_from = d_to = None
+        if date_from:
+            try:
+                d_from = datetime.strptime(date_from.strip(), "%Y-%m-%d").replace(tzinfo=JST)
+            except ValueError:
+                raise ValueError(f"date_fromを解釈できません: {date_from!r}（YYYY-MM-DDで指定）") from None
+        if date_to:
+            try:
+                # date_toは「当日の終わり」まで（翌0:00に終わる放映も含める）
+                d_to = datetime.strptime(date_to.strip(), "%Y-%m-%d").replace(tzinfo=JST) + timedelta(days=1)
+            except ValueError:
+                raise ValueError(f"date_toを解釈できません: {date_to!r}（YYYY-MM-DDで指定）") from None
         now = datetime.now(JST)
         hits = []
         for wave in waves:
@@ -697,13 +718,43 @@ class Recorder:
             except RecorderError:
                 continue
             for sid, svc in services.items():
+                if ch and ch not in unicodedata.normalize("NFKC", svc["name"]):
+                    continue
                 for pr in svc["programs"]:
                     if pr["ref"] or not pr["title"]:
                         continue
-                    if kw in pr["title"] or kw in pr.get("desc", ""):
-                        hits.append({**pr, "wave": wave,
-                                     "serviceName": svc["name"],
-                                     "past": pr["start"] < now.isoformat()})
+                    if d_from or d_to:
+                        start = datetime.fromisoformat(pr["start"])
+                        end = datetime.fromisoformat(pr["end"])
+                        if (d_from and end <= d_from) or (d_to and start >= d_to):
+                            continue
+                    if kw:
+                        # detailも検索対象（出演者・あらすじ等にのみ語が存在する番組の取りこぼし防止）
+                        if not (kw in unicodedata.normalize("NFKC", pr["title"])
+                                or kw in unicodedata.normalize("NFKC", pr.get("desc", ""))
+                                or kw in unicodedata.normalize("NFKC", pr.get("detail", ""))):
+                            continue
+                    hits.append({**pr, "wave": wave,
+                                 "serviceName": svc["name"],
+                                 "past": pr["start"] < now.isoformat()})
         hits.sort(key=lambda h: h["start"])
         future = [h for h in hits if not h["past"]]
         return (future + [h for h in hits if h["past"]])[:limit]
+
+    def epg_detail(self, sid, eid, wave=None):
+        """1番組の全情報（detail全文含む）。見つからなければNone。
+        sid/eidはint（文字列の解釈は呼び出し側）。wave省略時はTRD→BS→CSの順に探す。"""
+        if wave and wave not in TYPE_BY_WAVE:
+            raise ValueError(f"waveを解釈できません: {wave!r}")
+        for w in ((wave,) if wave else ("TRD", "BS", "CS")):
+            try:
+                services = self.epg_services(w)
+            except RecorderError:
+                continue
+            svc = services.get(sid)
+            if not svc:
+                continue
+            for pr in svc["programs"]:
+                if pr["eid"] == eid:
+                    return {**pr, "wave": w, "serviceName": svc["name"]}
+        return None

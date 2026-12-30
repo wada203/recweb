@@ -19,6 +19,7 @@ import argparse
 import os
 import sys
 from contextlib import redirect_stdout
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -134,13 +135,43 @@ def titles(count: int = 50) -> list:
 
 
 @mcp.tool()
-def epg_search(keyword: str, limit: int = 30) -> list:
-    """番組表をキーワード検索（地上/BS/CS対象）。今後の放映分を先頭に返す。
+def epg_search(keyword: str = "", channel: str = "", date_from: str = "", date_to: str = "",
+               limit: int = 30) -> list:
+    """番組表を検索する（地上/BS/CS対象）。条件はすべて省略可・少なくとも1つ必要。
+    今後の放映分を先頭に返す。
+
+    keyword: タイトル・説明文・番組詳細の部分一致（例: "興行収入", "国宝"）。
+    channel: チャンネル名の部分一致（例: "日テレ" → 日テレ１。正確な名前はepg_channelsで確認）。
+    date_from/date_to: "YYYY-MM-DD"。期間と重複する放映を返す（单日なら同日を両方指定）。
+    keyword/channelは全角/半角が正規化されるため、半角入力（例: "日テレ1"）でも一致する。
+    注意: チャンネル名や日付はkeywordでは検索できない。それぞれ専用のパラメータを使うこと。
     各ヒットは start/end（JST ISO8601）, title, desc, serviceName, wave, sid/eid を含む。
-    注意: 番組表のデータは全角の英数字で表記されるため、半角のキーワード
-    （例: "AI"）ではほぼヒットしない。全角（例: "ＡＩ"）や日本語のキーワードで検索すること。"""
+    detail（番組詳細）は先頭500字程度に切り詰めて返す。ヒットはdetail一致の場合があり
+    （切り詰められた本文には見えないため）、全文はepg_detail(sid, eid)で取得すること。"""
     rec = _require()
-    return _guard(lambda: rec.epg_search(keyword, limit=limit))
+    if not (keyword.strip() or channel.strip() or date_from.strip() or date_to.strip()):
+        raise ToolError("keyword / channel / date_from / date_to のいずれかは指定してください"
+                        "（チャンネルの番組一覧ならchannel+日付、内容検索ならkeyword）")
+    try:
+        if date_from:
+            datetime.strptime(date_from.strip(), "%Y-%m-%d")
+        if date_to:
+            datetime.strptime(date_to.strip(), "%Y-%m-%d")
+    except ValueError:
+        raise ToolError("date_from / date_to は YYYY-MM-DD 形式で指定してください") from None
+
+    def work():
+        return rec.epg_search(keyword, channel=channel, date_from=date_from,
+                              date_to=date_to, limit=limit)
+
+    hits = _guard(work)
+    # detail（数KB/番組）を切り詰め応答サイズを抑える。recorder側は全文のまま
+    # （Web側 server.py は影響を受けない）。hitsは浅いコピーなのでEPGキャッシュは不変。
+    for h in hits:
+        d = h.get("detail", "")
+        if len(d) > 500:
+            h["detail"] = d[:500] + "…（省略—全文はepg_detail）"
+    return hits
 
 
 @mcp.tool()
@@ -154,6 +185,37 @@ def epg_channels(wave: str = "TRD") -> list:
         return [{"serviceId": f"0x{sid:04x}", "name": v["name"],
                  "programCount": len(v["programs"])}
                 for sid, v in sorted(services.items())]
+
+    return _guard(work)
+
+
+@mcp.tool()
+def epg_detail(sid: str | int, eid: str | int) -> dict:
+    """1番組の全情報を取得する（detail・番組詳細の全文を含む）。
+    epg_searchでdetailが切り詰められている場合、全文を取得する場合に使う。
+
+    sid: epg_search結果のsid、またはepg_channelsのserviceId
+    （数値・10進文字列・0x始まりの16進文字列のいずれも可）。
+    eid: epg_search結果のevent ID（数値または10進文字列）。
+    title/desc/detail（全文）/start/end/serviceName/wave/sid/eid を返す。
+    見つからない場合（番組表の更新でイベントが無くなった等）はエラーになる。"""
+    rec = _require()
+
+    def work():
+        try:
+            if isinstance(sid, int):
+                s_id = sid
+            else:
+                s = str(sid).strip()
+                s_id = int(s, 16) if s.lower().startswith("0x") else int(s, 10)
+            e_id = eid if isinstance(eid, int) else int(str(eid).strip(), 10)
+        except (ValueError, TypeError):
+            raise ToolError(f"sid/eidを解釈できません: {sid!r} / {eid!r}") from None
+        d = rec.epg_detail(s_id, e_id)
+        if d is None:
+            raise ToolError(f"番組が見つかりません: sid={s_id}, eid={e_id}"
+                            "（番組表が更新されている可能性あり。epg_searchで再検索すること）")
+        return d
 
     return _guard(work)
 
